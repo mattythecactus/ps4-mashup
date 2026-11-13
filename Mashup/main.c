@@ -106,6 +106,8 @@ typedef struct { int16_t*pcm; long n; int rate; char title[64]; float bpm; doubl
 static Lane lane[2];
 static SDL_AudioDeviceID adev;
 static float master_vol=0.85f; static float xf=0.0f; static int preview_mode=0;
+static int recording=0, highlighted=0;
+static int16_t*recbuf=NULL; static long recn=0, reccap=0;
 static float bass_env=0, vocal_env=0;
 
 static int16_t*decode(const char*path,long*n,int*sr){
@@ -133,6 +135,17 @@ static void build_waveform(Lane*ln){ if(!ln->pcm||ln->n<2)return; int cols=900; 
   for(int c=0;c<cols;c++){ long s=(long)c*ln->n/cols; long e=(long)(c+1)*ln->n/cols; if(e>s+1)e=s+1; if(e>ln->n)e=ln->n;
     float mn=0,mx=0; for(long i=s;i<e && i<ln->n-1;i++){ float v=(ln->pcm[i*2]+ln->pcm[i*2+1])*0.5f/32768.0f; if(v<mn)mn=v; if(v>mx)mx=v; }
     ln->wmin[c]=mn; ln->wmax[c]=mx; } }
+static void write_wav(const char*path, int16_t*pcm, long frames, int rate){
+  FILE*f=fopen(path,"wb"); if(!f)return;
+  /* RIFF header */
+  uint32_t data_sz=frames*2*2; uint32_t riff_sz=36+data_sz;
+  fwrite("RIFF",1,4,f); fwrite(&riff_sz,4,1,f); fwrite("WAVE",1,4,f);
+  fwrite("fmt ",1,4,f); uint32_t fmt_sz=16; fwrite(&fmt_sz,4,1,f);
+  uint16_t audiofmt=1, chans=2, bits=16; uint32_t byte_rate=rate*chans*bits/8; uint16_t block_align=chans*bits/8;
+  fwrite(&audiofmt,2,1,f); fwrite(&chans,2,1,f); fwrite(&rate,4,1,f); fwrite(&byte_rate,4,1,f); fwrite(&block_align,2,1,f); fwrite(&bits,2,1,f);
+  fwrite("data",1,4,f); fwrite(&data_sz,4,1,f);
+  fwrite(pcm,2,frames*2,f);
+  fclose(f); }
 
 /* track browser */
 #define MAXT 512
@@ -276,13 +289,15 @@ static void audio_cb(void*u,Uint8*st,int len){ (void)u; int16_t*o=(int16_t*)st; 
       if(ln->pos<0)ln->pos=0;
       ln->vu=fmaxf(ln->vu*0.985f, fmaxf(fabsf(L),fabsf(R))); }
     float m=master_vol; L*=m; R*=m; L=clampf(L,-1,1); R=clampf(R,-1,1);
-    o[i*2]=(int16_t)(L*32000); o[i*2+1]=(int16_t)(R*32000); } }
+    o[i*2]=(int16_t)(L*32000); o[i*2+1]=(int16_t)(R*32000);
+    if(recording){ if(recn+1>reccap){ reccap=reccap?reccap*2:OUTSR*10; recbuf=realloc(recbuf,reccap*4); } recbuf[recn*2]=(int16_t)(L*32000); recbuf[recn*2+1]=(int16_t)(R*32000); recn++; } } }
 
 /* ---------- main ---------- */
 int main(int argc,char**argv){
   (void)argc;(void)argv;
   gen_splash_audio();
-  if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_AUDIO)<0) return 1;
+  if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_AUDIO|SDL_INIT_JOYSTICK)<0) return 1;
+  SDL_Joystick*pad=NULL; if(SDL_NumJoysticks()>0) pad=SDL_JoystickOpen(0);
   SDL_Window*win=SDL_CreateWindow("BANGERSnMASHED",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,W,H,0);
   SDL_Surface*surf=SDL_GetWindowSurface(win);
   fb=(uint32_t*)surf->pixels; T=malloc(W*H*4); bgb=malloc(W*H*4);
@@ -303,9 +318,15 @@ int main(int argc,char**argv){
   int running=1; SDL_Event e; uint32_t t0=SDL_GetTicks();
   int browser_nav_cooldown=0;
   while(running){
-    while(SDL_PollEvent(&e)){ if(e.type==SDL_QUIT)running=0; }
+    while(SDL_PollEvent(&e)){ if(e.type==SDL_QUIT)running=0;
+      if(e.type==SDL_JOYBUTTONDOWN && e.jbutton.button==8){ /* Share = record toggle */
+        if(!recording){ recording=1; recn=0; reccap=0; if(recbuf){free(recbuf);recbuf=NULL;} }
+        else { recording=0; /* write WAV */
+          char path[256]; snprintf(path,sizeof path,"/mnt/usb0/BANGERSnMASHED/BangersMashedUp/mash_%d.wav",(int)SDL_GetTicks());
+          write_wav(path,recbuf,recn,OUTSR);
+          if(recbuf){free(recbuf);recbuf=NULL;} recn=0; reccap=0; } } } }
     OrbisPadData pd; memset(&pd,0,sizeof pd); if(tph>=0) scePadReadState(tph,&pd);
-    static int pu=0,pd_=0,pl=0,pr=0,pxb=0,po=0,pk0=0,pk1=0,ps1=0,ps2=0,pt=0,pr2=0,pl2=0,ptp=0,po2=0;
+    static int pu=0,pd_=0,pl=0,pr=0,pxb=0,pk0=0,pk1=0,ps1=0,ps2=0,pt=0,pr2=0,pl2=0,ptp=0,po2=0,pr3=0,pl3=0;
     double now=(SDL_GetTicks()-t0)/1000.0;
     if(in_splash){ if(now>=10.0){ in_splash=0; playing_splash=0; splash_pos=0; } }
     else if(browser_open){
@@ -326,7 +347,7 @@ int main(int argc,char**argv){
         pxb=1; }
       if(!(pd.buttons&ORBIS_PAD_BUTTON_CROSS))pxb=0;
       /* Options closes browser */
-      if((pd.buttons&ORBIS_PAD_BUTTON_OPTIONS)&&!po){ browser_open=0; po=1; } if(!(pd.buttons&ORBIS_PAD_BUTTON_OPTIONS))po=0;
+      if((pd.buttons&ORBIS_PAD_BUTTON_OPTIONS)&&!po2){ browser_open=0; po2=1; } if(!(pd.buttons&ORBIS_PAD_BUTTON_OPTIONS))po2=0;
     } else {
       /* D-pad Left/Right = pause track 1/2 */
       if((pd.buttons&ORBIS_PAD_BUTTON_LEFT)&&!pl){ lane[0].playing=!lane[0].playing; pl=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_LEFT))pl=0;
@@ -337,9 +358,6 @@ int main(int argc,char**argv){
       /* left stick horizontal = fine crossfader (touchpad not exposed via this API) */
       { int lx=(int)pd.leftStick.x-128; if(lx>20||lx<-20) xf=clampf(xf+lx/128.0f*0.005f,-1,1); }
       if((pd.buttons&ORBIS_PAD_BUTTON_CROSS)&&!pxb){ lane[0].playing=!lane[0].playing; lane[1].playing=lane[0].playing; pxb=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_CROSS))pxb=0;
-      if((pd.buttons&ORBIS_PAD_BUTTON_CIRCLE)&&!po){ master_vol=master_vol>0.5f?0.3f:0.85f; po=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_CIRCLE))po=0;
-      if((pd.buttons&ORBIS_PAD_BUTTON_TRIANGLE)&&!pk0){ lane[0].keylock=!lane[0].keylock; pk0=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_TRIANGLE))pk0=0;
-      if((pd.buttons&ORBIS_PAD_BUTTON_SQUARE)&&!pk1){ lane[1].keylock=!lane[1].keylock; pk1=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_SQUARE))pk1=0;
       if((pd.buttons&ORBIS_PAD_BUTTON_L1)&&!ps1){ lane[1].bpm_mul=lane[0].bpm_mul; ps1=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_L1))ps1=0;
       if((pd.buttons&ORBIS_PAD_BUTTON_R1)&&!ps2){ lane[0].bpm_mul=lane[1].bpm_mul; ps2=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_R1))ps2=0;
       /* R2 = set cue point at current pos; L2 = jump to cue */
@@ -393,7 +411,8 @@ int main(int argc,char**argv){
       text(F_CAP,1520,910,"INST",ACC[0],1,0,0); text(F_CAP,1830,910,"ACAP",ACC[1],1,0,0);
       rect(0,H-40,W,40,C_PANEL,1);
       char st[200]; snprintf(st,sizeof st,"INST %.0f BPM (%s)  |  ACAP %.0f BPM (%s)  |  MIX %.0f%%  |  %s",lane[0].bpm*lane[0].bpm_mul,lane[0].keylock?"KL":"VINYL",lane[1].bpm*lane[1].bpm_mul,lane[1].keylock?"KL":"VINYL",(xf+1)*50,lane[0].playing?"PLAYING":"STOPPED");
-      text(F_LBL,20,H-26,st,C_DIM,1,0,0); }
+      text(F_LBL,20,H-26,st,C_DIM,1,0,0);
+      if(recording){ text(F_LBL,W-120,H-26,"REC",C_RED,1,0,0); rrect(W-130,H-30,10,10,5,C_RED,1,0); }
 
     memcpy(fb,T,W*H*4); SDL_UpdateWindowSurface(win);
   }
