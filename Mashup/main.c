@@ -175,8 +175,10 @@ static void audio_cb(void*u,Uint8*st,int len){ (void)u; int16_t*o=(int16_t*)st; 
     else {
       /* sidechain: measure acapella envelope for ducking */
       static float sc_env=0;
-      /* crossfader gains */
-      float t=(xf+1)/2.0f; float ga=cosf(t*PI/2); float gb=sinf(t*PI/2);
+      /* crossfader = dominant % (balance), not volume, not transition:
+         both tracks full at center; dominant stays full, other fades to 0 */
+      float ga = (xf<=0)?1.0f:(1.0f-xf);
+      float gb = (xf>=0)?1.0f:(1.0f+xf);
       for(int d=0;d<2;d++){ Lane*ln=&lane[d]; if(!ln->pcm||!ln->playing)continue;
         double step=ln->bpm_mul*ln->rate/(double)OUTSR;
         long p=(long)ln->pos; if(p>=0&&p<ln->n-1){ float f=(float)(ln->pos-p); int16_t*s=&ln->pcm[p*2];
@@ -292,14 +294,25 @@ int main(int argc,char**argv){
     double now=(SDL_GetTicks()-t0)/1000.0;
     if(in_splash){ if(now>=10.0){ in_splash=0; playing_splash=0; splash_pos=0; } }
     else {
-      if((pd.buttons&ORBIS_PAD_BUTTON_UP)&&!pu){ lane[0].bpm_mul=clampf(lane[0].bpm_mul+0.01f,0.4f,2.5f); pu=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_UP))pu=0;
-      if((pd.buttons&ORBIS_PAD_BUTTON_DOWN)&&!pd_){ lane[0].bpm_mul=clampf(lane[0].bpm_mul-0.01f,0.4f,2.5f); pd_=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_DOWN))pd_=0;
-      if((pd.buttons&ORBIS_PAD_BUTTON_LEFT)&&!pl){ lane[1].bpm_mul=clampf(lane[1].bpm_mul-0.01f,0.4f,2.5f); pl=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_LEFT))pl=0;
-      if((pd.buttons&ORBIS_PAD_BUTTON_RIGHT)&&!pr){ lane[1].bpm_mul=clampf(lane[1].bpm_mul+0.01f,0.4f,2.5f); pr=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_RIGHT))pr=0;
+      /* D-pad: L/R pause individual tracks; U/D adjust crossfader (dominant %) */
+      if((pd.buttons&ORBIS_PAD_BUTTON_LEFT)&&!pl){ lane[0].playing=!lane[0].playing; pl=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_LEFT))pl=0;
+      if((pd.buttons&ORBIS_PAD_BUTTON_RIGHT)&&!pr){ lane[1].playing=!lane[1].playing; pr=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_RIGHT))pr=0;
+      if((pd.buttons&ORBIS_PAD_BUTTON_UP)&&!pu){ xf=clampf(xf-0.05f,-1,1); pu=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_UP))pu=0;
+      if((pd.buttons&ORBIS_PAD_BUTTON_DOWN)&&!pd_){ xf=clampf(xf+0.05f,-1,1); pd_=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_DOWN))pd_=0;
+      /* L-stick horizontal: fine crossfader */
+      if(pd.leftStick.x!=0){ xf=clampf(xf+pd.leftStick.x/32768.0f*0.01f,-1,1); }
       if((pd.buttons&ORBIS_PAD_BUTTON_CROSS)&&!pxb){ lane[0].playing=!lane[0].playing; lane[1].playing=lane[0].playing; pxb=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_CROSS))pxb=0;
       if((pd.buttons&ORBIS_PAD_BUTTON_CIRCLE)&&!po){ master_vol=master_vol>0.5f?0.3f:0.85f; po=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_CIRCLE))po=0;
       if((pd.buttons&ORBIS_PAD_BUTTON_TRIANGLE)&&!pk0){ lane[0].keylock=!lane[0].keylock; pk0=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_TRIANGLE))pk0=0;
       if((pd.buttons&ORBIS_PAD_BUTTON_SQUARE)&&!pk1){ lane[1].keylock=!lane[1].keylock; pk1=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_SQUARE))pk1=0;
+      /* controller light bar: color by crossfader dominance */
+      if(tph>=0){ OrbisPadColor lc; float w1=(xf<=0)?1.0f:(1.0f-xf); float w2=(xf>=0)?1.0f:(1.0f+xf);
+        lc.r=(uint8_t)(255*(0.9f*w1+0.2f*w2)); lc.g=(uint8_t)(120*(w1*w2)); lc.b=(uint8_t)(255*(0.9f*w2+0.2f*w1));
+        scePadSetLightBar(tph,&lc); }
+      /* beat rumble on kick */
+      static int beat_prev=0; int beat_now=0;
+      if(lane[0].playing&&lane[0].bpm>0){ double b=floor((lane[0].pos/lane[0].rate)*lane[0].bpm/60.0); if((int)b!=beat_prev){ beat_prev=(int)b; beat_now=1; } }
+      if(tph>=0){ OrbisPadVibeParam vp; memset(&vp,0,sizeof vp); if(beat_now){ vp.smMotor=80; vp.lgMotor=120; } scePadSetVibration(tph,&vp); }
       /* Sync 1: match track2 bpm to track1 (L1 button) */
       if((pd.buttons&ORBIS_PAD_BUTTON_L1)&&!ps1){ lane[1].bpm_mul=lane[0].bpm_mul; ps1=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_L1))ps1=0;
       /* Sync 2: match track1 bpm to track2 (R1 button) */
@@ -314,7 +327,7 @@ int main(int argc,char**argv){
     else {
       /* top bar */
       rect(0,0,W,60,C_PANEL,1); text(F_TITLE,20,18,"BANGERSnMASHED",C_ORANGE,1,0,0);
-      text(F_CAP,W-460,22,"X play  O mute  Tri/Sq keylock  L1/R1 sync  Dpad BPM",C_DIM,1,0,0);
+      text(F_CAP,W-520,22,"X play/pause both  L/R pause 1/2  U/D crossfader  L1/R1 sync  Tri/Sq keylock",C_DIM,1,0,0);
       /* channel rack */
       chan_strip(0,20,80,260,980); chan_strip(1,300,80,260,980);
       /* center waveforms */
