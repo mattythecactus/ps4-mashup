@@ -101,11 +101,11 @@ static void text_c(int f,float xc,float y,const char*s,uint32_t c,float a,int ta
 
 /* ---------- audio ---------- */
 #define OUTSR 48000
-typedef struct { int16_t*pcm; long n; int rate; char title[64]; float bpm; double pos; int playing; float vol; float bpm_mul; int keylock;
+typedef struct { int16_t*pcm; long n; int rate; char title[64]; float bpm; double pos; double cue; int hascue; int playing; float vol; float bpm_mul; int keylock;
   float*wmin,*wmax; int nw; float vu; } Lane;
 static Lane lane[2];
 static SDL_AudioDeviceID adev;
-static float master_vol=0.85f; static float xf=0.0f;
+static float master_vol=0.85f; static float xf=0.0f; static int preview_mode=0;
 static float bass_env=0, vocal_env=0;
 
 static int16_t*decode(const char*path,long*n,int*sr){
@@ -268,7 +268,8 @@ static void audio_cb(void*u,Uint8*st,int len){ (void)u; int16_t*o=(int16_t*)st; 
           float pk=fmaxf(fabsf(l),fabsf(r)); bass_env=bass_env*0.995f+pk*0.005f; }
         float gain=(d==0)?(1.0f-clampf(vocal_env*2.0f,0,0.5f)):1.0f;
         float cg=(d==0)?ga:gb;
-        L+=l*ln->vol*gain*cg; R+=r*ln->vol*gain*cg; }
+        if(!preview_mode){ L+=l*ln->vol*gain*cg; R+=r*ln->vol*gain*cg; }
+      }
       ln->pos+=step;
       if(d==0 && ln->vol>0.01f){ if(ln->pos>=ln->n-1) ln->pos=0; }   /* instrumental loops until muted/discarded */
       else { if(ln->pos>=ln->n-1){ln->pos=ln->n-1;ln->playing=0;} }
@@ -304,7 +305,7 @@ int main(int argc,char**argv){
   while(running){
     while(SDL_PollEvent(&e)){ if(e.type==SDL_QUIT)running=0; }
     OrbisPadData pd; memset(&pd,0,sizeof pd); if(tph>=0) scePadReadState(tph,&pd);
-    static int pu=0,pd_=0,pl=0,pr=0,pxb=0,po=0,pk0=0,pk1=0,ps1=0,ps2=0,pt=0;
+    static int pu=0,pd_=0,pl=0,pr=0,pxb=0,po=0,pk0=0,pk1=0,ps1=0,ps2=0,pt=0,pr2=0,pl2=0,ptp=0,po2=0;
     double now=(SDL_GetTicks()-t0)/1000.0;
     if(in_splash){ if(now>=10.0){ in_splash=0; playing_splash=0; splash_pos=0; } }
     else if(browser_open){
@@ -341,8 +342,13 @@ int main(int argc,char**argv){
       if((pd.buttons&ORBIS_PAD_BUTTON_SQUARE)&&!pk1){ lane[1].keylock=!lane[1].keylock; pk1=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_SQUARE))pk1=0;
       if((pd.buttons&ORBIS_PAD_BUTTON_L1)&&!ps1){ lane[1].bpm_mul=lane[0].bpm_mul; ps1=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_L1))ps1=0;
       if((pd.buttons&ORBIS_PAD_BUTTON_R1)&&!ps2){ lane[0].bpm_mul=lane[1].bpm_mul; ps2=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_R1))ps2=0;
+      /* R2 = set cue point at current pos; L2 = jump to cue */
+      if((pd.buttons&ORBIS_PAD_BUTTON_R2)&&!pr2){ lane[0].cue=lane[0].pos; lane[0].hascue=1; pr2=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_R2))pr2=0;
+      if((pd.buttons&ORBIS_PAD_BUTTON_L2)&&!pl2){ if(lane[0].hascue){ lane[0].pos=lane[0].cue; lane[0].playing=0; } pl2=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_L2))pl2=0;
+      /* Touchpad click = preview mode (silent cue) toggle */
+      if((pd.buttons&ORBIS_PAD_BUTTON_TOUCH_PAD)&&!ptp){ preview_mode=!preview_mode; ptp=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_TOUCH_PAD))ptp=0;
       /* Options opens browser */
-      if((pd.buttons&ORBIS_PAD_BUTTON_OPTIONS)&&!pt){ browser_open=1; pt=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_OPTIONS))pt=0;
+      if((pd.buttons&ORBIS_PAD_BUTTON_OPTIONS)&&!po2){ browser_open=1; po2=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_OPTIONS))po2=0;
       /* controller light bar: color by vocal (acapella) energy */
       if(tph>=0){ float w1=(xf<=0)?1.0f:(1.0f-xf); float w2=(xf>=0)?1.0f:(1.0f+xf);
         uint8_t r=(uint8_t)(80+175*w2*vocal_env*4); uint8_t g=(uint8_t)(40+60*vocal_env*4); uint8_t b=(uint8_t)(200*vocal_env*4+40*w2);
@@ -360,7 +366,8 @@ int main(int argc,char**argv){
     else if(browser_open){ draw_browser(); }
     else {
       rect(0,0,W,60,C_PANEL,1); text(F_TITLE,20,18,"BANGERSnMASHED",C_ORANGE,1,0,0);
-      text(F_CAP,W-620,22,"Opts=browser  L/R pause 1/2  U/D crossfader  L1/R1 sync  Tri/Sq keylock  Cross play",C_DIM,1,0,0);
+      text(F_CAP,W-640,22,"Opts=browser  L/R pause 1/2  U/D crossfader  L1/R1 sync  Tri/Sq keylock  R2=cue L2=jump TP=preview",C_DIM,1,0,0);
+    if(preview_mode) text(F_CAP,20,62,"PREVIEW MODE (silent) - Dpad scrubs",C_YELLOW,1,0,0);
       chan_strip(0,20,80,260,980); chan_strip(1,300,80,260,980);
       for(int d=0;d<2;d++){
         float wy=80+d*500; rrect(580,wy,900,460,6,C_PANEL,1,0);
@@ -372,6 +379,8 @@ int main(int argc,char**argv){
           for(int y=y1;y<=y2;y++) if(y>=0&&y<H) px(580+c,y,ACC[d],0.55f); } }
         float posf=(float)(lane[d].pos/lane[d].n); if(posf<0)posf=0; if(posf>1)posf=1;
         line(580+posf*900,wy,580+posf*900,wy+460,2,C_TEXT,1);
+        /* cue marker */
+        if(lane[d].hascue){ float cp=(float)(lane[d].cue/lane[d].n); if(cp<0)cp=0; if(cp>1)cp=1; line(580+cp*900,wy+440,580+cp*900+12,wy+460,2,C_YELLOW,1); }
         /* VU meter */
         float v=lane[d].vu; if(v>1)v=1; rrect(580,wy+462,900,6,2,C_PANEL2,1,0); rrect(580,wy+462,900*v,6,2,ACC[d],1,0);
       }
