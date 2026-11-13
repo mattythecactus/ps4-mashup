@@ -106,6 +106,8 @@ typedef struct { int16_t*pcm; long n; int rate; char title[64]; float bpm; doubl
 static Lane lane[2];
 static SDL_AudioDeviceID adev;
 static float master_vol=0.85f; static float xf=0.0f; static int preview_mode=0;
+static int rename_mode=0, rename_col=0, rename_idx=0, rename_pos=0; static char rename_buf[64];
+static int browser_sel_drum=0;
 static int recording=0, highlighted=0;
 static int16_t*recbuf=NULL; static long recn=0, reccap=0;
 static float bass_env=0, vocal_env=0;
@@ -149,8 +151,8 @@ static void write_wav(const char*path, int16_t*pcm, long frames, int rate){
 
 /* track browser */
 #define MAXT 512
-static char inst_paths[MAXT][512], acap_paths[MAXT][512];
-static int ninst=0, nacap=0;
+static char inst_paths[MAXT][512], acap_paths[MAXT][512], drum_paths[MAXT][512];
+static int ninst=0, nacap=0, ndrum=0;
 static int browser_open=0, browser_sel_inst=0, browser_sel_acap=0, browser_col=0; /* 0=inst,1=acap */
 static void scan_dir(const char*dir,int depth){
   if(depth>4)return; DIR*dd=opendir(dir); if(!dd)return; struct dirent*e;
@@ -160,8 +162,10 @@ static void scan_dir(const char*dir,int depth){
     else { const char*ext=strrchr(e->d_name,'.'); if(ext&&(!strcasecmp(ext,".mp3")||!strcasecmp(ext,".wav")||!strcasecmp(ext,".ogg"))){
       /* categorize by path */
       int is_acap = (strcasestr(dir,"ccapella")||strcasestr(dir,"acapella")||strcasestr(p,"acapella"))?1:0;
+      int is_drum = (strcasestr(dir,"drum")||strcasestr(p,"drum"))?1:0;
       int is_inst = (strcasestr(dir,"nstrumental")||strcasestr(dir,"beat"))?1:0;
       if(is_acap && nacap<MAXT){ snprintf(acap_paths[nacap],512,"%s",p); nacap++; }
+      else if(is_drum && ndrum<MAXT){ snprintf(drum_paths[ndrum],512,"%s",p); ndrum++; }
       else if(is_inst && ninst<MAXT){ snprintf(inst_paths[ninst],512,"%s",p); ninst++; }
       else if(ninst<MAXT){ snprintf(inst_paths[ninst],512,"%s",p); ninst++; } /* default to inst */ } } }
   closedir(dd); }
@@ -237,28 +241,42 @@ static void draw_browser(void){
   rect(0,0,W,H,C_BG,0.85f);
   rrect(100,80,W-200,H-160,12,C_PANEL,1,0);
   text(F_TITLE,140,96,"TRACK BROWSER",C_ORANGE,1,0,0);
-  text(F_CAP,W-300,100,"Options=close  R-stick navigate  Cross=load  Tri=preview",C_DIM,1,0,0);
-  /* two columns */
-  const char*hdr[2]={"A - ACCAPELLAS","B - INSTRUMENTALS"};
-  int*sel[2]={&browser_sel_acap,&browser_sel_inst};
-  int cnt[2]={nacap,ninst};
-  char (*paths[2])[512]={acap_paths,inst_paths};
-  for(int col=0;col<2;col++){
-    float cx=140+col*(W-280)/2.0f; float cw=(W-280)/2.0f-20;
+  text(F_CAP,W-420,100,"Opts=close  R-stick nav  Cross=load  Tri=rename",C_DIM,1,0,0);
+  /* three columns */
+  const char*hdr[3]={"A - ACCAPELLAS","B - INSTRUMENTALS","D - DRUMS"};
+  int*sel[3]={&browser_sel_acap,&browser_sel_inst,&browser_sel_drum};
+  int cnt[3]={nacap,ninst,ndrum};
+  char (*paths[3])[512]={acap_paths,inst_paths,drum_paths};
+  for(int col=0;col<3;col++){
+    float cx=140+col*(W-280)/3.0f; float cw=(W-280)/3.0f-16;
     rrect(cx,140,cw,H-260,6,C_PANEL2,1,0);
     text(F_LBL,cx+12,150,hdr[col],col==browser_col?C_ORANGE:C_DIM,1,0,0);
     int start=0; int selv=*sel[col];
-    if(selv>12) start=selv-12;
-    int end=start+24; if(end>cnt[col])end=cnt[col];
+    if(selv>14) start=selv-14;
+    int end=start+28; if(end>cnt[col])end=cnt[col];
     for(int i=start;i<end;i++){
-      float y=180+(i-start)*22;
+      float y=180+(i-start)*18;
       int isSel=(i==selv);
-      if(isSel) rect((int)cx+4,(int)y-2,(int)cw-8,20,C_LINE,1);
+      if(isSel) rect((int)cx+4,(int)y-2,(int)cw-8,16,C_LINE,1);
       const char*b=strrchr(paths[col][i],'/'); b=b?b+1:paths[col][i];
-      char nm[64]; snprintf(nm,sizeof nm,"%s",b); char*d=strrchr(nm,'.'); if(d)*d=0;
-      text(F_CAP,cx+12,y,nm,isSel?C_TEXT:C_DIM,1,0,0);
+      char nm[56]; snprintf(nm,sizeof nm,"%s",b); char*d=strrchr(nm,'.'); if(d)*d=0;
+      text(F_CAP,cx+8,y,nm,isSel?C_TEXT:C_DIM,1,0,0);
     }
     char info[64]; snprintf(info,sizeof info,"%d tracks",cnt[col]); text(F_CAP,cx+12,H-110,info,C_DIM,1,0,0);
+  }
+  /* rename overlay */
+  if(rename_mode){
+    rrect(W/2-300,H/2-80,600,160,8,C_PANEL,1,0);
+    text(F_TITLE,W/2-280,H/2-60,"RENAME TRACK",C_ORANGE,1,0,0);
+    text(F_CAP,W/2-280,H/2-30,"Up/Down char  Left/Right move  Cross confirm  Sq backspace",C_DIM,1,0,0);
+    /* show rename_buf with cursor */
+    char disp[80]; snprintf(disp,sizeof disp,"%s",rename_buf);
+    text(F_MID,W/2-280,H/2+10,disp,C_TEXT,1,0,0);
+    /* cursor */
+    float cw=text_w(F_MID,rename_buf,0,0); /* approximate */
+    (void)cw;
+    text(F_MID,W/2-280+rename_pos*12,H/2+10,"_",C_ORANGE,1,0,0);
+    text(F_CAP,W/2-280,H/2+50,"Options=save  Circle=cancel",C_DIM,1,0,0);
   }
 }
 
@@ -309,8 +327,10 @@ int main(int argc,char**argv){
   /* scan paths */
   scan_dir("/mnt/usb0/BANGERSnMASHED/Instrumentals",0);
   scan_dir("/mnt/usb0/BANGERSnMASHED/Acapellas",0);
+  scan_dir("/mnt/usb0/BANGERSnMASHED/Drums",0);
   scan_dir("/data/BANGERSnMASHED/Instrumentals",0);
   scan_dir("/data/BANGERSnMASHED/Acapellas",0);
+  scan_dir("/data/BANGERSnMASHED/Drums",0);
   /* fallback demo */
   if(!lane[0].pcm){ for(int d=0;d<2;d++){lane[d].pcm=calloc(OUTSR*4,2); lane[d].n=OUTSR*4; lane[d].rate=OUTSR; lane[d].vol=0.9f; lane[d].bpm_mul=1.0f; lane[d].keylock=1; snprintf(lane[d].title,sizeof lane[d].title,d==0?"Instrumental":"Acapella"); lane[d].bpm=120; build_waveform(&lane[d]);} }
 
@@ -340,14 +360,59 @@ int main(int argc,char**argv){
       } if(browser_nav_cooldown>0) browser_nav_cooldown--;
       if(browser_sel_inst<0) browser_sel_inst=0; if(browser_sel_inst>=ninst&&ninst>0) browser_sel_inst=ninst-1;
       if(browser_sel_acap<0) browser_sel_acap=0; if(browser_sel_acap>=nacap&&nacap>0) browser_sel_acap=nacap-1;
-      /* Cross = load selected into the corresponding lane */
-      if((pd.buttons&ORBIS_PAD_BUTTON_CROSS)&&!pxb){
-        if(browser_col==0 && ninst>0) load_track(0,inst_paths[browser_sel_inst]);
-        else if(browser_col==1 && nacap>0) load_track(1,acap_paths[browser_sel_acap]);
-        pxb=1; }
-      if(!(pd.buttons&ORBIS_PAD_BUTTON_CROSS))pxb=0;
-      /* Options closes browser */
-      if((pd.buttons&ORBIS_PAD_BUTTON_OPTIONS)&&!po2){ browser_open=0; po2=1; } if(!(pd.buttons&ORBIS_PAD_BUTTON_OPTIONS))po2=0;
+      if(rename_mode){
+        /* rename mode: D-pad up/down = char, left/right = cursor, Cross = confirm char, Square = backspace, Circle = cancel, Options = save */
+        static const char* CHARSET="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 _-";
+        static int ci=0;
+        if((pd.buttons&ORBIS_PAD_BUTTON_UP)&&!pu){ ci=(ci+1)%64; rename_buf[rename_pos]=CHARSET[ci]; pu=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_UP))pu=0;
+        if((pd.buttons&ORBIS_PAD_BUTTON_DOWN)&&!pd_){ ci=(ci+63)%64; rename_buf[rename_pos]=CHARSET[ci]; pd_=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_DOWN))pd_=0;
+        if((pd.buttons&ORBIS_PAD_BUTTON_LEFT)&&!pl){ if(rename_pos>0) rename_pos--; pl=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_LEFT))pl=0;
+        if((pd.buttons&ORBIS_PAD_BUTTON_RIGHT)&&!pr){ if(rename_pos<62){ rename_pos++; if(rename_buf[rename_pos]==0) rename_buf[rename_pos]='A'; } pr=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_RIGHT))pr=0;
+        if((pd.buttons&ORBIS_PAD_BUTTON_CROSS)&&!pxb){ rename_pos++; if(rename_pos>62)rename_pos=62; if(rename_buf[rename_pos]==0) rename_buf[rename_pos]='A'; ci=0; pxb=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_CROSS))pxb=0;
+        if((pd.buttons&ORBIS_PAD_BUTTON_SQUARE)&&!pk0){ if(rename_pos>0){ rename_pos--; rename_buf[rename_pos]=0; } pk0=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_SQUARE))pk0=0;
+        if((pd.buttons&ORBIS_PAD_BUTTON_CIRCLE)&&!pk1){ rename_mode=0; pk1=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_CIRCLE))pk1=0;
+        if((pd.buttons&ORBIS_PAD_BUTTON_OPTIONS)&&!po2){
+          /* save rename: rename file on disk */
+          char*paths[3]={inst_paths[browser_sel_inst], acap_paths[browser_sel_acap], drum_paths[browser_sel_drum]};
+          char (*arrs[3])[512]={inst_paths,acap_paths,drum_paths};
+          int idxs[3]={browser_sel_inst,browser_sel_acap,browser_sel_drum};
+          int col=browser_col;
+          char oldpath[512]; snprintf(oldpath,512,"%s",paths[col]);
+          char dir[512]; snprintf(dir,512,"%s",oldpath); char*sl=strrchr(dir,'/'); if(sl){ *sl=0; }
+          char newpath[512]; snprintf(newpath,512,"%s/%s",dir,rename_buf);
+          rename(oldpath,newpath);
+          snprintf(arrs[col][idxs[col]],512,"%s",newpath);
+          rename_mode=0; po2=1; }
+        if(!(pd.buttons&ORBIS_PAD_BUTTON_OPTIONS))po2=0;
+      } else {
+        /* right stick navigation */
+        if(browser_nav_cooldown==0){
+          int rx=(int)pd.rightStick.x-128, ry=(int)pd.rightStick.y-128;
+          if(ry < -30){ if(browser_col==0) browser_sel_inst--; else if(browser_col==1) browser_sel_acap--; else browser_sel_drum--; browser_nav_cooldown=8; }
+          if(ry > 30){ if(browser_col==0) browser_sel_inst++; else if(browser_col==1) browser_sel_acap++; else browser_sel_drum++; browser_nav_cooldown=8; }
+          if(rx < -30) browser_col=0;
+          if(rx > 30){ if(browser_col==0) browser_col=1; else if(browser_col==1) browser_col=2; }
+        } if(browser_nav_cooldown>0) browser_nav_cooldown--;
+        if(browser_sel_inst<0) browser_sel_inst=0; if(ninst>0 && browser_sel_inst>=ninst) browser_sel_inst=ninst-1;
+        if(browser_sel_acap<0) browser_sel_acap=0; if(nacap>0 && browser_sel_acap>=nacap) browser_sel_acap=nacap-1;
+        if(browser_sel_drum<0) browser_sel_drum=0; if(ndrum>0 && browser_sel_drum>=ndrum) browser_sel_drum=ndrum-1;
+        /* Cross = load selected into the corresponding lane */
+        if((pd.buttons&ORBIS_PAD_BUTTON_CROSS)&&!pxb){
+          if(browser_col==0 && ninst>0) load_track(0,inst_paths[browser_sel_inst]);
+          else if(browser_col==1 && nacap>0) load_track(1,acap_paths[browser_sel_acap]);
+          pxb=1; }
+        if(!(pd.buttons&ORBIS_PAD_BUTTON_CROSS))pxb=0;
+        /* Triangle = rename selected track */
+        if((pd.buttons&ORBIS_PAD_BUTTON_TRIANGLE)&&!pk0){
+          int idx = (browser_col==0)?browser_sel_inst:(browser_col==1)?browser_sel_acap:browser_sel_drum;
+          char (*arr)[512] = (browser_col==0)?inst_paths:(browser_col==1)?acap_paths:drum_paths;
+          const char*b=strrchr(arr[idx],'/'); b=b?b+1:arr[idx];
+          snprintf(rename_buf,64,"%s",b); char*d=strrchr(rename_buf,'.'); if(d)*d=0;
+          rename_pos=strlen(rename_buf); rename_mode=1; pk0=1; }
+        if(!(pd.buttons&ORBIS_PAD_BUTTON_TRIANGLE))pk0=0;
+        /* Options closes browser */
+        if((pd.buttons&ORBIS_PAD_BUTTON_OPTIONS)&&!po2){ browser_open=0; po2=1; } if(!(pd.buttons&ORBIS_PAD_BUTTON_OPTIONS))po2=0;
+      }
     } else {
       /* D-pad Left/Right = pause track 1/2 */
       if((pd.buttons&ORBIS_PAD_BUTTON_LEFT)&&!pl){ lane[0].playing=!lane[0].playing; pl=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_LEFT))pl=0;
