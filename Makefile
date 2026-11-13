@@ -5,7 +5,7 @@ CONTENT_ID  := IV0000-BMSH00001_00-BANGERSNMASHED00
 
 LIBS        := -lc -lkernel -lc++ -lSceUserService -lSceVideoOut -lSceAudioOut -lScePad -lSceSysmodule -lSDL2
 EXTRAFLAGS  := -O2 -Wno-unused-value
-ASSETS 		:= $(wildcard assets/*.*) $(wildcard assets/audio/*)
+ASSETS 		:= $(wildcard assets/*.*) $(wildcard assets/audio/*) $(wildcard assets/splash/*)
 LIBMODULES  := $(wildcard sce_module/*)
 
 TOOLCHAIN   := $(OO_PS4_TOOLCHAIN)
@@ -37,6 +37,7 @@ $(CONTENT_ID).pkg: pkg.gp4
 
 pkg.gp4: eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png $(LIBMODULES) $(ASSETS)
 	$(TOOLCHAIN)/bin/$(CDIR)/create-gp4 -out $@ --content-id=$(CONTENT_ID) --files "$^"
+	python3 gen/gp4tree.py $@
 
 sce_sys/param.sfo: Makefile
 	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core sfo_new $@
