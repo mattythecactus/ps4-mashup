@@ -103,10 +103,11 @@ static void text_r(int f,float xr,float y,const char*s,uint32_t c,float a,int ta
 
 /* ---------- audio ---------- */
 #define OUTSR 48000
-typedef struct { int16_t*pcm; long n; int rate; char title[64]; float bpm; double pos; int playing; float vol; float bpm_mul; int keylock; } Lane;
+typedef struct { int16_t*pcm; long n; int rate; char title[64]; float bpm; double pos; int playing; float vol; float bpm_mul; int keylock;
+  float*wmin,*wmax; int nw; float vu,vuh; } Lane;
 static Lane lane[2];
 static SDL_AudioDeviceID adev;
-static float master_vol=0.85f;
+static float master_vol=0.85f; static float xf=0.0f;
 static int16_t*decode(const char*path,long*n,int*sr){
   /* try WAV */
   FILE*f=fopen(path,"rb");
@@ -130,6 +131,10 @@ static int16_t*decode(const char*path,long*n,int*sr){
       *n=fc; *sr=r; return pcm; } }
   return 0; }
 
+static void build_waveform(Lane*ln){ if(!ln->pcm||ln->n<2)return; int cols=900; ln->nw=cols; ln->wmin=malloc(cols*sizeof(float)); ln->wmax=malloc(cols*sizeof(float));
+  for(int c=0;c<cols;c++){ long s=(long)c*ln->n/cols; long e=(long)(c+1)*ln->n/cols; if(e>s+1){ e=s+1; } if(e>ln->n)e=ln->n;
+    float mn=0,mx=0; for(long i=s;i<e && i<ln->n-1;i++){ float v=(ln->pcm[i*2]+ln->pcm[i*2+1])*0.5f/32768.0f; if(v<mn)mn=v; if(v>mx)mx=v; }
+    ln->wmin[c]=mn; ln->wmax[c]=mx; } }
 static float splash_audio[OUTSR*10*2];
 static void gen_splash_audio(void){
   /* 0-4s: low hum + strike at 3s; 4-10s: DnB remix sting (GTA SA/V vibe) */
@@ -168,15 +173,19 @@ static void audio_cb(void*u,Uint8*st,int len){ (void)u; int16_t*o=(int16_t*)st; 
   for(int i=0;i<n;i++){ float L=0,R=0;
     if(playing_splash){ if(splash_pos<OUTSR*10){ L=splash_audio[(int)splash_pos*2]; R=splash_audio[(int)splash_pos*2+1]; splash_pos+=1.0; } }
     else {
+      /* sidechain: measure acapella envelope for ducking */
+      static float sc_env=0;
+      /* crossfader gains */
+      float t=(xf+1)/2.0f; float ga=cosf(t*PI/2); float gb=sinf(t*PI/2);
       for(int d=0;d<2;d++){ Lane*ln=&lane[d]; if(!ln->pcm||!ln->playing)continue;
-        float rate=ln->keylock?1.0f:ln->bpm_mul; /* keylock keeps pitch; vinyl changes it */
-        double step=(ln->keylock?ln->bpm_mul:1.0f)*ln->rate/(double)OUTSR; /* tempo change always */
-        /* Actually: bpm_mul changes speed; keylock preserves pitch via shifter (simplified: just resample) */
-        step=ln->bpm_mul*ln->rate/(double)OUTSR;
+        double step=ln->bpm_mul*ln->rate/(double)OUTSR;
         long p=(long)ln->pos; if(p>=0&&p<ln->n-1){ float f=(float)(ln->pos-p); int16_t*s=&ln->pcm[p*2];
           float l=(s[0]+(s[2]-s[0])*f)*(1/32768.0f); float r=(s[1]+(s[3]-s[1])*f)*(1/32768.0f);
-          L+=l*ln->vol; R+=r*ln->vol; }
-        ln->pos+=step; if(ln->pos>=ln->n-1){ln->pos=ln->n-1;ln->playing=0;} if(ln->pos<0)ln->pos=0; } }
+          if(d==1){ float pk=fmaxf(fabsf(l),fabsf(r)); sc_env=sc_env*0.995f+pk*0.005f; }
+          float gain=(d==0)?(1.0f-clampf(sc_env*2.5f,0,0.6f)):1.0f;
+          float cg=(d==0)?ga:gb;
+          L+=l*ln->vol*gain*cg; R+=r*ln->vol*gain*cg; }
+        ln->pos+=step; if(ln->pos>=ln->n-1){ln->pos=ln->n-1;ln->playing=0;} if(ln->pos<0)ln->pos=0; ln->vu=fmaxf(ln->vu*0.99f, fmaxf(fabsf(L),fabsf(R))); } }
     float m=master_vol; L*=m; R*=m; L=clampf(L,-1,1); R=clampf(R,-1,1);
     o[i*2]=(int16_t)(L*32000); o[i*2+1]=(int16_t)(R*32000); } }
 
@@ -201,8 +210,8 @@ static void scan_dir(const char*dir,int src,int depth){
     else { const char*ext=strrchr(e->d_name,'.'); if(ext&&(!strcasecmp(ext,".mp3")||!strcasecmp(ext,".wav")||!strcasecmp(ext,".ogg"))){
       long n; int sr; int16_t*pcm=decode(p,&n,&sr); if(pcm){ /* store as track option - simplified: just load into first empty lane */
         /* for PoC: auto-load first two audio files found into the two lanes */
-        if(!lane[0].pcm){ lane[0].pcm=pcm; lane[0].n=n; lane[0].rate=sr; lane[0].vol=0.9f; lane[0].bpm_mul=1.0f; lane[0].playing=0; lane[0].bpm=120; snprintf(lane[0].title,sizeof lane[0].title,"%s",e->d_name); }
-        else if(!lane[1].pcm){ lane[1].pcm=pcm; lane[1].n=n; lane[1].rate=sr; lane[1].vol=0.9f; lane[1].bpm_mul=1.0f; lane[1].playing=0; lane[1].bpm=120; snprintf(lane[1].title,sizeof lane[1].title,"%s",e->d_name); }
+        if(!lane[0].pcm){ lane[0].pcm=pcm; lane[0].n=n; lane[0].rate=sr; lane[0].vol=0.9f; lane[0].bpm_mul=1.0f; lane[0].playing=0; lane[0].keylock=1; lane[0].bpm=120; snprintf(lane[0].title,sizeof lane[0].title,"%s",e->d_name); build_waveform(&lane[0]); }
+        else if(!lane[1].pcm){ lane[1].pcm=pcm; lane[1].n=n; lane[1].rate=sr; lane[1].vol=0.9f; lane[1].bpm_mul=1.0f; lane[1].playing=0; lane[1].keylock=1; lane[1].bpm=120; snprintf(lane[1].title,sizeof lane[1].title,"%s",e->d_name); build_waveform(&lane[1]); }
         else free(pcm); } } } }
   closedir(dd); }
 
@@ -271,7 +280,7 @@ int main(int argc,char**argv){
   /* auto-scan USB + internal for tracks */
   scan_dir("/mnt/usb0",2,0); scan_dir("/data",1,0);
   /* fallback demo */
-  if(!lane[0].pcm){ for(int d=0;d<2;d++){lane[d].pcm=calloc(OUTSR*4,2); lane[d].n=OUTSR*4; lane[d].rate=OUTSR; lane[d].vol=0.9f; lane[d].bpm_mul=1.0f; lane[d].keylock=1; snprintf(lane[d].title,sizeof lane[d].title,d==0?"Instrumental":"Acapella"); lane[d].bpm=120;} }
+  if(!lane[0].pcm){ for(int d=0;d<2;d++){lane[d].pcm=calloc(OUTSR*4,2); lane[d].n=OUTSR*4; lane[d].rate=OUTSR; lane[d].vol=0.9f; lane[d].bpm_mul=1.0f; lane[d].keylock=1; snprintf(lane[d].title,sizeof lane[d].title,d==0?"Instrumental":"Acapella"); lane[d].bpm=120; build_waveform(&lane[d]);} }
 
   int tph=-1,uid=0; sceUserServiceGetInitialUser(&uid); tph=scePadGetHandle(uid,0,0); if(tph<0) tph=scePadOpen(uid,0,0,NULL);
   int running=1; SDL_Event e; uint32_t t0=SDL_GetTicks();
@@ -295,6 +304,8 @@ int main(int argc,char**argv){
       if((pd.buttons&ORBIS_PAD_BUTTON_L1)&&!ps1){ lane[1].bpm_mul=lane[0].bpm_mul; ps1=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_L1))ps1=0;
       /* Sync 2: match track1 bpm to track2 (R1 button) */
       if((pd.buttons&ORBIS_PAD_BUTTON_R1)&&!ps2){ lane[0].bpm_mul=lane[1].bpm_mul; ps2=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_R1))ps2=0;
+      /* crossfader via left analog stick horizontal */
+      if(pd.leftStick.x!=0){ xf=clampf(xf+pd.leftStick.x/32768.0f*0.02f,-1,1); }
     }
 
     /* render */
@@ -310,16 +321,31 @@ int main(int argc,char**argv){
       for(int d=0;d<2;d++){
         float wy=80+d*500; rrect(580,wy,900,460,6,C_PANEL,1,0);
         text(F_LBL,596,wy+8,d==0?"INSTRUMENTAL":"ACAPELLA",ACC[d],1,0,0);
+        /* waveform */
+        if(lane[d].wmin){ for(int c=0;c<900;c++){ float mn=lane[d].wmin[c], mx=lane[d].wmax[c];
+          int y1=(int)(wy+230 - mx*200); int y2=(int)(wy+230 - mn*200);
+          if(y1>wy+455)y1=wy+455; if(y2>wy+455)y2=wy+455; if(y1<wy+5)y1=wy+5; if(y2<wy+5)y2=wy+5;
+          if(y2<y1){int t2=y1;y1=y2;y2=t2;}
+          for(int y=y1;y<=y2;y++) if(y>=0&&y<H) px(580+c,y,ACC[d],0.55f); } }
+        /* playhead */
         float posf=(float)(lane[d].pos/lane[d].n); if(posf<0)posf=0; if(posf>1)posf=1;
-        line(580+posf*900,wy,580+posf*900,wy+460,2,ACC[d],1);
+        line(580+posf*900,wy,580+posf*900,wy+460,2,C_TEXT,1);
       }
       /* mixer */
       rrect(1500,80,380,980,6,C_PANEL,1,0); text(F_TITLE,1520,92,"MIXER",C_ORANGE,1,0,0);
       for(int d=0;d<2;d++){ float mx=1520+d*150; text(F_CAP,mx,120,d==0?"INST":"ACAP",ACC[d],1,0,0); fader(mx,140,40,700,lane[d].vol,ACC[d]); }
       text(F_CAP,1740,120,"MASTER",C_TEXT,1,0,0); fader(1740,140,40,700,master_vol,C_ORANGE);
+      /* crossfader */
+      text(F_CAP,1520,860,"CROSSFADER (L-stick X)",C_DIM,1,0,0);
+      rrect(1520,880,340,24,4,C_PANEL2,1,0);
+      float cxp=1520+170+xf*150; rrect(cxp-8,876,16,32,4,C_ORANGE,1,0);
+      text(F_CAP,1520,910,"A",ACC[0],1,0,0); text(F_CAP,1840,910,"B",ACC[1],1,0,0);
+      /* VU meters */
+      text(F_CAP,1520,940,"VU",C_DIM,1,0,0);
+      for(int d=0;d<2;d++){ float v=lane[d].vu; if(v>1)v=1; rrect(1520+d*60,960,50,8,2,C_PANEL2,1,0); rrect(1520+d*60,960,50*v,8,2,ACC[d],1,0); }
       /* bottom status */
       rect(0,H-40,W,40,C_PANEL,1);
-      char st[160]; snprintf(st,sizeof st,"INST %.0f BPM (%s)  |  ACAP %.0f BPM (%s)  |  %s",lane[0].bpm*lane[0].bpm_mul,lane[0].keylock?"KL":"VINYL",lane[1].bpm*lane[1].bpm_mul,lane[1].keylock?"KL":"VINYL",lane[0].playing?"PLAYING":"STOPPED");
+      char st[200]; snprintf(st,sizeof st,"INST %.0f BPM (%s)  |  ACAP %.0f BPM (%s)  |  XF %.2f  |  %s",lane[0].bpm*lane[0].bpm_mul,lane[0].keylock?"KL":"VINYL",lane[1].bpm*lane[1].bpm_mul,lane[1].keylock?"KL":"VINYL",xf,lane[0].playing?"PLAYING":"STOPPED");
       text(F_LBL,20,H-26,st,C_DIM,1,0,0); }
 
     memcpy(fb,T,W*H*4); SDL_UpdateWindowSurface(win);
