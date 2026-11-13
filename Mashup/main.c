@@ -269,7 +269,10 @@ static void audio_cb(void*u,Uint8*st,int len){ (void)u; int16_t*o=(int16_t*)st; 
         float gain=(d==0)?(1.0f-clampf(vocal_env*2.0f,0,0.5f)):1.0f;
         float cg=(d==0)?ga:gb;
         L+=l*ln->vol*gain*cg; R+=r*ln->vol*gain*cg; }
-      ln->pos+=step; if(ln->pos>=ln->n-1){ln->pos=ln->n-1;ln->playing=0;} if(ln->pos<0)ln->pos=0;
+      ln->pos+=step;
+      if(d==0 && ln->vol>0.01f){ if(ln->pos>=ln->n-1) ln->pos=0; }   /* instrumental loops until muted/discarded */
+      else { if(ln->pos>=ln->n-1){ln->pos=ln->n-1;ln->playing=0;} }
+      if(ln->pos<0)ln->pos=0;
       ln->vu=fmaxf(ln->vu*0.985f, fmaxf(fabsf(L),fabsf(R))); }
     float m=master_vol; L*=m; R*=m; L=clampf(L,-1,1); R=clampf(R,-1,1);
     o[i*2]=(int16_t)(L*32000); o[i*2+1]=(int16_t)(R*32000); } }
