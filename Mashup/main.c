@@ -288,10 +288,10 @@ int main(int argc,char**argv){
   adev=SDL_OpenAudioDevice(NULL,0,&w,&g,0); SDL_PauseAudioDevice(adev,0);
 
   /* scan paths */
-  scan_dir("/mnt/usb0/BangersNmashed/Instrumentals",0);
-  scan_dir("/mnt/usb0/BangersNmashed/Accapellas",0);
-  scan_dir("/data/BangersNmashed/Instrumentals",0);
-  scan_dir("/data/BangersNmashed/Accapellas",0);
+  scan_dir("/mnt/usb0/BANGERSnMASHED/Instrumentals",0);
+  scan_dir("/mnt/usb0/BANGERSnMASHED/Acapellas",0);
+  scan_dir("/data/BANGERSnMASHED/Instrumentals",0);
+  scan_dir("/data/BANGERSnMASHED/Acapellas",0);
   /* fallback demo */
   if(!lane[0].pcm){ for(int d=0;d<2;d++){lane[d].pcm=calloc(OUTSR*4,2); lane[d].n=OUTSR*4; lane[d].rate=OUTSR; lane[d].vol=0.9f; lane[d].bpm_mul=1.0f; lane[d].keylock=1; snprintf(lane[d].title,sizeof lane[d].title,d==0?"Instrumental":"Acapella"); lane[d].bpm=120; build_waveform(&lane[d]);} }
 
