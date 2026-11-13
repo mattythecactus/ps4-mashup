@@ -428,8 +428,6 @@ int main(int argc,char**argv){
       /* R2 = set cue point at current pos; L2 = jump to cue */
       if((pd.buttons&ORBIS_PAD_BUTTON_R2)&&!pr2){ lane[0].cue=lane[0].pos; lane[0].hascue=1; pr2=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_R2))pr2=0;
       if((pd.buttons&ORBIS_PAD_BUTTON_L2)&&!pl2){ if(lane[0].hascue){ lane[0].pos=lane[0].cue; lane[0].playing=0; } pl2=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_L2))pl2=0;
-      /* Touchpad click = preview mode (silent cue) toggle */
-      if((pd.buttons&ORBIS_PAD_BUTTON_TOUCH_PAD)&&!ptp){ preview_mode=!preview_mode; ptp=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_TOUCH_PAD))ptp=0;
       /* Options opens browser */
       if((pd.buttons&ORBIS_PAD_BUTTON_OPTIONS)&&!po2){ browser_open=1; po2=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_OPTIONS))po2=0;
       /* controller light bar: color by vocal (acapella) energy */
@@ -470,7 +468,7 @@ int main(int argc,char**argv){
       rrect(1500,80,380,980,6,C_PANEL,1,0); text(F_TITLE,1520,92,"MIXER",C_ORANGE,1,0,0);
       for(int d=0;d<2;d++){ float mx=1520+d*150; text(F_CAP,mx,120,d==0?"INST":"ACAP",ACC[d],1,0,0); fader(mx,140,40,700,lane[d].vol,ACC[d]); }
       text(F_CAP,1740,120,"MASTER",C_TEXT,1,0,0); fader(1740,140,40,700,master_vol,C_ORANGE);
-      text(F_CAP,1520,860,"CROSSFADER (touchpad / U-D)",C_DIM,1,0,0);
+      text(F_CAP,1520,860,"CROSSFADER (Dpad U/D fine, L/R adjust)",C_DIM,1,0,0);
       rrect(1520,880,340,24,4,C_PANEL2,1,0);
       float cxp=1520+170+xf*150; rrect(cxp-8,876,16,32,4,C_ORANGE,1,0);
       text(F_CAP,1520,910,"INST",ACC[0],1,0,0); text(F_CAP,1830,910,"ACAP",ACC[1],1,0,0);
