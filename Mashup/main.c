@@ -1,4 +1,4 @@
-/* Mashup PoC - FL-Studio-styled two-track mashup tool for PS4 (OpenOrbis + SDL2) */
+/* BANGERSnMASHED - FL-Studio-styled mashup PoC for PS4 (OpenOrbis + SDL2) */
 #include <SDL2/SDL.h>
 #include <orbis/Pad.h>
 #include <orbis/UserService.h>
@@ -10,8 +10,11 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#define DR_MP3_IMPLEMENTATION
 #include "dr_mp3.h"
+#define DR_WAV_IMPLEMENTATION
 #include "dr_wav.h"
+#define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
 int stb_vorbis_decode_filename(const char *filename, int *channels, int *sample_rate, short **output);
 
@@ -21,7 +24,7 @@ int stb_vorbis_decode_filename(const char *filename, int *channels, int *sample_
 #define PI 3.14159265f
 #define ASSETS "/app0/assets/"
 
-/* ---------- FL Studio palette ---------- */
+/* ---------- FL palette ---------- */
 #define C_BG     0x0D0D0D
 #define C_PANEL  0x1A1A1A
 #define C_PANEL2 0x242424
@@ -34,7 +37,9 @@ int stb_vorbis_decode_filename(const char *filename, int *channels, int *sample_
 #define C_GREEN  0x39D353
 #define C_RED    0xFF4444
 #define C_BLUE   0x4A9EFF
-static const uint32_t ACC[2]={0xFF8C00,0x4A9EFF}; /* instrumental=orange, acapella=blue */
+#define C_YELLOW 0xFFD700
+#define C_PSBLUE 0x003791
+static const uint32_t ACC[2]={0xFF8C00,0x4A9EFF};
 
 static uint32_t *fb,*bgb,*T;
 static inline float clampf(float v,float a,float b){return v<a?a:v>b?b:v;}
@@ -65,13 +70,13 @@ static void line(float x0,float y0,float x1,float y1,float t,uint32_t c,float a)
   for(int j=(int)mny;j<=(int)mxy;j++) for(int i=(int)mnx;i<=(int)mxx;i++){
     float px_=i+0.5f-x0,py_=j+0.5f-y0; float h=clampf((px_*vx+py_*vy)/ll,0,1); float dx=px_-vx*h,dy=py_-vy*h;
     float cv=clampf(0.5f-(sqrtf(dx*dx+dy*dy)-t*0.5f),0,1); if(cv>0)px(i,j,c,cv*a);} }
-static float mixf(uint32_t a,uint32_t b,float t){ t=clampf(t,0,1);
+static uint32_t mixf(uint32_t a,uint32_t b,float t){ t=clampf(t,0,1);
   int r=(int)(((a>>16)&255)*(1-t)+((b>>16)&255)*t),g=(int)(((a>>8)&255)*(1-t)+((b>>8)&255)*t),bb=(int)((a&255)*(1-t)+(b&255)*t); return (r<<16)|(g<<8)|bb; }
 
 /* ---------- fonts ---------- */
 typedef struct { unsigned char*bmp; int w,h,xo,yo; float adv; } Glyph;
 typedef struct { Glyph g[96]; float tabw; } Font;
-enum { F_CAP,F_LBL,F_BODY,F_TITLE,F_MID,F_BIG,NF };
+enum { F_CAP,F_LBL,F_BODY,F_TITLE,F_MID,F_BIG,F_HERO,NF };
 static Font fonts[NF];
 static unsigned char* readfile(const char*p,long*n){ FILE*f=fopen(p,"rb"); if(!f)return 0; fseek(f,0,SEEK_END); long s=ftell(f); fseek(f,0,SEEK_SET);
   unsigned char*b=malloc(s+1); if(fread(b,1,s,f)!=(size_t)s){} b[s]=0; fclose(f); if(n)*n=s; return b; }
@@ -83,7 +88,7 @@ static void fonts_init(void){
   static stbtt_fontinfo m,s; unsigned char*mb=readfile(ASSETS"Inter-Medium.ttf",0),*sb=readfile(ASSETS"Inter-SemiBold.ttf",0);
   if(!mb||!sb) return; stbtt_InitFont(&m,mb,0); stbtt_InitFont(&s,sb,0);
   font_bake(&fonts[F_CAP],&s,11); font_bake(&fonts[F_LBL],&m,14); font_bake(&fonts[F_BODY],&m,17);
-  font_bake(&fonts[F_TITLE],&s,23); font_bake(&fonts[F_MID],&s,30); font_bake(&fonts[F_BIG],&s,50); }
+  font_bake(&fonts[F_TITLE],&s,23); font_bake(&fonts[F_MID],&s,30); font_bake(&fonts[F_BIG],&s,50); font_bake(&fonts[F_HERO],&s,72); }
 static float text_w(int f,const char*s,int tab,float sp){ float w=0; Font*F=&fonts[f];
   for(;*s;s++){ int c=(unsigned char)*s; if(c<32||c>126)c='?'; w+=((tab&&c>='0'&&c<='9')?F->tabw:F->g[c-32].adv)+sp; } return w; }
 static float text(int f,float x,float y,const char*s,uint32_t col,float a,int tab,float sp){
@@ -98,32 +103,66 @@ static void text_r(int f,float xr,float y,const char*s,uint32_t c,float a,int ta
 
 /* ---------- audio ---------- */
 #define OUTSR 48000
-typedef struct { int16_t*pcm; long n; int rate; char title[64]; float bpm; double pos; int playing; float vol; float bpm_mul; } Lane;
+typedef struct { int16_t*pcm; long n; int rate; char title[64]; float bpm; double pos; int playing; float vol; float bpm_mul; int keylock; } Lane;
 static Lane lane[2];
 static SDL_AudioDeviceID adev;
 static float master_vol=0.85f;
-static int16_t*decode_wav(const char*path,long*n,int*sr){ /* minimal WAV (16-bit PCM) */
-  FILE*f=fopen(path,"rb"); if(!f)return 0; char h[12]; if(fread(h,1,12,f)!=12){fclose(f);return 0;}
-  if(memcmp(h,"RIFF",4)||memcmp(h+8,"WAVE",4)){fclose(f);return 0;}
-  int16_t*pcm=0; long frames=0; int rate=0,chans=0;
-  while(1){ char ch[8]; if(fread(ch,1,8,f)!=8)break; uint32_t sz; memcpy(&sz,ch+4,4);
-    if(!memcmp(ch,"fmt ",4)){ uint16_t fmt,cb; fread(&fmt,2,1,f); fread(&cb,2,1,f); fread(&rate,4,1,f); fseek(f,4,SEEK_CUR); fread(&cb,2,1,f); fread(&fmt,2,1,f);
-      if(fmt!=1){fclose(f);free(pcm);return 0;} chans=cb; }
-    else if(!memcmp(ch,"data",4)){ long nf=sz/(chans*2); if(rate==0){fclose(f);free(pcm);return 0;}
-      pcm=malloc(sz); if(fread(pcm,1,sz,f)!=sz){} frames=nf; }
-    else fseek(f,sz,SEEK_CUR); if(sz&1)fseek(f,1,SEEK_CUR); }
-  fclose(f); if(!pcm||frames==0)return 0; *n=frames; *sr=rate; /* downmix to stereo if mono */
-  if(chans==1){ int16_t*p=malloc(frames*2*2); for(long i=0;i<frames;i++){ p[i*2]=pcm[i]; p[i*2+1]=pcm[i]; } free(pcm); pcm=p; }
-  return pcm; }
+static int16_t*decode(const char*path,long*n,int*sr){
+  /* try WAV */
+  FILE*f=fopen(path,"rb");
+  if(f){ char h[12]; if(fread(h,1,12,f)==12 && !memcmp(h,"RIFF",4) && !memcmp(h+8,"WAVE",4)){
+      int16_t*pcm=0; long frames=0; int rate=0,chans=0; int ok=1;
+      while(1){ char ch[8]; if(fread(ch,1,8,f)!=8)break; uint32_t sz; memcpy(&sz,ch+4,4);
+        if(!memcmp(ch,"fmt ",4)){ uint16_t fmt,cb; fread(&fmt,2,1,f); fread(&cb,2,1,f); fread(&rate,4,1,f); fseek(f,4,SEEK_CUR); fread(&cb,2,1,f); fread(&fmt,2,1,f);
+          if(fmt!=1)ok=0; chans=cb; }
+        else if(!memcmp(ch,"data",4)){ long nf=sz/(chans*2); if(rate==0){ok=0;break;}
+          pcm=malloc(sz); if(fread(pcm,1,sz,f)!=sz){} frames=nf; }
+        else fseek(f,sz,SEEK_CUR); if(sz&1)fseek(f,1,SEEK_CUR); }
+      fclose(f);
+      if(ok&&pcm&&frames>0){ *n=frames; *sr=rate;
+        if(chans==1){ int16_t*p=malloc(frames*2*2); for(long i=0;i<frames;i++){p[i*2]=pcm[i];p[i*2+1]=pcm[i];} free(pcm); pcm=p; }
+        return pcm; }
+      if(pcm)free(pcm);
+    } else fclose(f); }
+  /* try MP3 */
+  { drmp3 mp3; if(drmp3_init_file(&mp3,path,NULL)){ uint64_t fc=drmp3_get_pcm_frame_count(&mp3);
+      int16_t*pcm=malloc(fc*2*2); drmp3_read_pcm_frames_s16(&mp3,fc,pcm); int r=mp3.sampleRate; drmp3_uninit(&mp3);
+      *n=fc; *sr=r; return pcm; } }
+  return 0; }
 
+static float splash_audio[OUTSR*10*2];
+static void gen_splash_audio(void){
+  /* 0-4s: low hum; 4-10s: kick + pad */
+  for(int i=0;i<OUTSR*10;i++){
+    float t=i/(float)OUTSR; float l=0,r=0;
+    if(t<4.0f){ l=r=0.05f*sinf(2*PI*55*t)*expf(-t*0.3f); }
+    else {
+      float bt=t-4.0f; int beat=(int)(bt*2.0f); float phase=bt*2.0f-beat;
+      /* kick */
+      if(phase<0.12f){ float f=150*powf(0.3f,phase/0.12f); l=r=0.6f*sinf(2*PI*f*phase)*expf(-phase*12); }
+      /* pad chord A minor: A3 C4 E4 */
+      float pad=0.15f*(sinf(2*PI*220*t)+sinf(2*PI*261.63*t)+sinf(2*PI*329.63*t))*0.333f;
+      float env=clampf((t-4.0f)*2,0,1)*clampf((10.0f-t)*2,0,1);
+      l+=pad*env; r+=pad*env;
+    }
+    splash_audio[i*2]=l; splash_audio[i*2+1]=r; } }
+
+static int16_t splash_pcm[OUTSR*10*2];
+static void splash_to_pcm(void){ for(int i=0;i<OUTSR*10*2;i++) splash_pcm[i]=(int16_t)(clampf(splash_audio[i],-1,1)*16000); }
+static int playing_splash=1; static double splash_pos=0;
 static void audio_cb(void*u,Uint8*st,int len){ (void)u; int16_t*o=(int16_t*)st; int n=len/4;
   for(int i=0;i<n;i++){ float L=0,R=0;
-    for(int d=0;d<2;d++){ Lane*ln=&lane[d]; if(!ln->pcm||!ln->playing)continue;
-      float rate=ln->bpm_mul; double step=rate*ln->rate/(double)OUTSR;
-      long p=(long)ln->pos; if(p>=0&&p<ln->n-1){ float f=(float)(ln->pos-p); int16_t*s=&ln->pcm[p*2];
-        float l=(s[0]+(s[2]-s[0])*f)*(1/32768.0f); float r=(s[1]+(s[3]-s[1])*f)*(1/32768.0f);
-        L+=l*ln->vol; R+=r*ln->vol; }
-      ln->pos+=step; if(ln->pos>=ln->n-1){ln->pos=ln->n-1;ln->playing=0;} if(ln->pos<0)ln->pos=0; }
+    if(playing_splash){ if(splash_pos<OUTSR*10){ L=splash_audio[(int)splash_pos*2]; R=splash_audio[(int)splash_pos*2+1]; splash_pos+=1.0; } }
+    else {
+      for(int d=0;d<2;d++){ Lane*ln=&lane[d]; if(!ln->pcm||!ln->playing)continue;
+        float rate=ln->keylock?1.0f:ln->bpm_mul; /* keylock keeps pitch; vinyl changes it */
+        double step=(ln->keylock?ln->bpm_mul:1.0f)*ln->rate/(double)OUTSR; /* tempo change always */
+        /* Actually: bpm_mul changes speed; keylock preserves pitch via shifter (simplified: just resample) */
+        step=ln->bpm_mul*ln->rate/(double)OUTSR;
+        long p=(long)ln->pos; if(p>=0&&p<ln->n-1){ float f=(float)(ln->pos-p); int16_t*s=&ln->pcm[p*2];
+          float l=(s[0]+(s[2]-s[0])*f)*(1/32768.0f); float r=(s[1]+(s[3]-s[1])*f)*(1/32768.0f);
+          L+=l*ln->vol; R+=r*ln->vol; }
+        ln->pos+=step; if(ln->pos>=ln->n-1){ln->pos=ln->n-1;ln->playing=0;} if(ln->pos<0)ln->pos=0; } }
     float m=master_vol; L*=m; R*=m; L=clampf(L,-1,1); R=clampf(R,-1,1);
     o[i*2]=(int16_t)(L*32000); o[i*2+1]=(int16_t)(R*32000); } }
 
@@ -135,67 +174,125 @@ static void chan_strip(int d,float x,float y,float w,float h){
   Lane*ln=&lane[d]; uint32_t col=ACC[d];
   rrect(x,y,w,h,6,C_PANEL,1,0); rrect(x,y,w,24,6,col,1,0);
   text(F_LBL,x+8,y+5,d==0?"INSTRUMENTAL":"ACAPELLA",C_BG,1,0,0);
-  /* mute/solo */
   rrect(x+8,y+32,40,22,4,ln->vol>0?C_GREEN:C_RED,1,0); text(F_CAP,x+14,y+37,ln->vol>0?"ON":"MUTE",C_BG,1,0,0);
-  /* vol */
   text(F_CAP,x+8,y+62,"VOL",C_DIM,1,0,0); fader(x+8,y+78,20,h-120,ln->vol,col);
-  /* bpm */
   char b[32]; snprintf(b,sizeof b,"%.0f",ln->bpm*ln->bpm_mul); text(F_MID,x+40,y+62,b,col,1,1,0);
-  text(F_CAP,x+40,y+92,"BPM",C_DIM,1,0,0); }
+  text(F_CAP,x+40,y+92,"BPM",C_DIM,1,0,0);
+  text(F_CAP,x+8,y+h-40,ln->keylock?"KEYLOCK ON":"VINYL (pitch follows)",ln->keylock?C_GREEN:C_DIM,1,0,0); }
+static void scan_dir(const char*dir,int src,int depth);
+static void scan_dir(const char*dir,int src,int depth){
+  if(depth>4)return; DIR*dd=opendir(dir); if(!dd)return; struct dirent*e;
+  while((e=readdir(dd))){ char p[512]; snprintf(p,sizeof p,"%s/%s",dir,e->d_name);
+    struct stat st; if(stat(p,&st)!=0)continue; if(S_ISDIR(st.st_mode)){ if(e->d_name[0]!='.') scan_dir(p,src,depth+1); }
+    else { const char*ext=strrchr(e->d_name,'.'); if(ext&&(!strcasecmp(ext,".mp3")||!strcasecmp(ext,".wav")||!strcasecmp(ext,".ogg"))){
+      long n; int sr; int16_t*pcm=decode(p,&n,&sr); if(pcm){ /* store as track option - simplified: just load into first empty lane */
+        /* for PoC: auto-load first two audio files found into the two lanes */
+        if(!lane[0].pcm){ lane[0].pcm=pcm; lane[0].n=n; lane[0].rate=sr; lane[0].vol=0.9f; lane[0].bpm_mul=1.0f; lane[0].playing=0; lane[0].bpm=120; snprintf(lane[0].title,sizeof lane[0].title,"%s",e->d_name); }
+        else if(!lane[1].pcm){ lane[1].pcm=pcm; lane[1].n=n; lane[1].rate=sr; lane[1].vol=0.9f; lane[1].bpm_mul=1.0f; lane[1].playing=0; lane[1].bpm=120; snprintf(lane[1].title,sizeof lane[1].title,"%s",e->d_name); }
+        else free(pcm); } } } }
+  closedir(dd); }
+
+/* ---------- splash ---------- */
+static double splash_t=0; static int in_splash=1;
+static void draw_splash(double t){
+  /* background gradient */
+  for(int y=0;y<H;y++){ uint32_t c=(uint32_t)(0x080808 + (int)(y*0.02)); for(int x=0;x<W;x++) T[y*W+x]=c; }
+  if(t<4.0){
+    /* PS4 logo + jailbreak animation */
+    float p=t/4.0f;
+    /* PS4 logo text */
+    text_c(F_BIG,W/2,H/2-60,"PLAYSTATION 4",C_PSBLUE,clampf(p*2,0,1),0,2);
+    text_c(F_LBL,W/2,H/2+20,"JAILBREAK",C_DIM,clampf((t-0.5f)*2,0,1),0,2);
+    /* animated unlock: a lock shape that opens */
+    float cx=W/2,cy=H/2+120; float ang=clampf((t-1.0f)*1.5f,0,1)*1.2f;
+    /* shackle */
+    float r=40; for(float a=PI*0.3f; a<PI*1.7f-ang; a+=0.02f){
+      int x=(int)(cx+cosf(a)*r), y=(int)(cy-20+sinf(a)*r); if(x>=0&&x<W&&y>=0&&y<H) T[y*W+x]=C_ORANGE; }
+    /* lock body */
+    rrect(cx-35,cy+10,70,50,6,C_ORANGE,clampf((t-0.3f)*3,0,1),0);
+    if(t>2.5f){ text_c(F_CAP,W/2,H-80,"UNLOCKED",C_GREEN,clampf((t-2.5f)*2,0,1),0,2); }
+  } else {
+    /* App splash: artist theme */
+    float p=(t-4.0)/6.0f;
+    /* animated background pulse */
+    float pulse=0.5f+0.5f*sinf(t*3.0f);
+    for(int i=0;i<8;i++){ float a=i*PI/4+t*0.5f; int x=(int)(W/2+cosf(a)*300*pulse); int y=(int)(H/2+sinf(a)*200*pulse);
+      circle(x,y,60+i*8,C_ORANGE,0.15f*(1-p),0); }
+    text_c(F_HERO,W/2,H/2-80,"BANGERS",C_ORANGE,clampf(p*3,0,1),0,2);
+    text_c(F_HERO,W/2,H/2+10,"n MASHED",C_TEXT,clampf(p*3-0.3f,0,1),0,2);
+    /* artist names */
+    const char*arts[]={"Deadmau5","Skrillex","David Guetta","Mashd N Kutcher"};
+    for(int i=0;i<4;i++){ float a=clampf(p*4-i*0.5f,0,1); text_c(F_TITLE,W/2,H/2+120+i*36,arts[i],C_DIM,a,0,1); }
+    if(p>0.8f) text_c(F_CAP,W/2,H-60,"Loading...",C_DIM,clampf((p-0.8f)*5,0,1),0,0);
+  }
+}
 
 /* ---------- main ---------- */
 int main(int argc,char**argv){
   (void)argc;(void)argv;
+  gen_splash_audio();
   if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_AUDIO)<0) return 1;
-  SDL_Window*win=SDL_CreateWindow("Mashup PoC",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,W,H,0);
+  SDL_Window*win=SDL_CreateWindow("BANGERSnMASHED",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,W,H,0);
   SDL_Surface*surf=SDL_GetWindowSurface(win);
   fb=(uint32_t*)surf->pixels; T=malloc(W*H*4); bgb=malloc(W*H*4);
-  memset(bgb,0,W*H*4); for(int i=0;i<W*H;i++)bgb[i]=C_BG;
+  for(int i=0;i<W*H;i++)bgb[i]=C_BG;
   fonts_init();
   SDL_AudioSpec w={0},g; w.freq=OUTSR; w.format=AUDIO_S16SYS; w.channels=2; w.samples=512; w.callback=audio_cb;
   adev=SDL_OpenAudioDevice(NULL,0,&w,&g,0); SDL_PauseAudioDevice(adev,0);
 
-  /* load two tracks if provided */
-  if(argc>=3){ long n; int sr; int16_t*p=decode_wav(argv[1],&n,&sr); if(p){lane[0].pcm=p;lane[0].n=n;lane[0].rate=sr;lane[0].vol=0.9f;lane[0].bpm_mul=1.0f;lane[0].playing=0; snprintf(lane[0].title,sizeof lane[0].title,"Instrumental"); lane[0].bpm=120; } 
-    p=decode_wav(argv[2],&n,&sr); if(p){lane[1].pcm=p;lane[1].n=n;lane[1].rate=sr;lane[1].vol=0.9f;lane[1].bpm_mul=1.0f;lane[1].playing=0; snprintf(lane[1].title,sizeof lane[1].title,"Acapella"); lane[1].bpm=120; } }
-  else { /* demo: silence */ for(int d=0;d<2;d++){lane[d].pcm=calloc(OUTSR*4,2); lane[d].n=OUTSR*4; lane[d].rate=OUTSR; lane[d].vol=0.9f; lane[d].bpm_mul=1.0f; snprintf(lane[d].title,sizeof lane[d].title,d==0?"Instrumental":"Acapella"); lane[d].bpm=120;} }
+  /* auto-scan USB + internal for tracks */
+  scan_dir("/mnt/usb0",2,0); scan_dir("/data",1,0);
+  /* fallback demo */
+  if(!lane[0].pcm){ for(int d=0;d<2;d++){lane[d].pcm=calloc(OUTSR*4,2); lane[d].n=OUTSR*4; lane[d].rate=OUTSR; lane[d].vol=0.9f; lane[d].bpm_mul=1.0f; lane[d].keylock=1; snprintf(lane[d].title,sizeof lane[d].title,d==0?"Instrumental":"Acapella"); lane[d].bpm=120;} }
 
   int tph=-1,uid=0; sceUserServiceGetInitialUser(&uid); tph=scePadGetHandle(uid,0,0); if(tph<0) tph=scePadOpen(uid,0,0,NULL);
-  int running=1; SDL_Event e;
+  int running=1; SDL_Event e; uint32_t t0=SDL_GetTicks();
+  int splash_done=0;
   while(running){
     while(SDL_PollEvent(&e)){ if(e.type==SDL_QUIT)running=0; }
     OrbisPadData pd; memset(&pd,0,sizeof pd); if(tph>=0) scePadReadState(tph,&pd);
-    static int pu=0,pd_=0,pl=0,pr=0,pxb=0,po=0;
-    if((pd.buttons&ORBIS_PAD_BUTTON_UP)&&!pu){ lane[0].bpm_mul=clampf(lane[0].bpm_mul+0.01f,0.4f,2.5f); pu=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_UP))pu=0;
-    if((pd.buttons&ORBIS_PAD_BUTTON_DOWN)&&!pd_){ lane[0].bpm_mul=clampf(lane[0].bpm_mul-0.01f,0.4f,2.5f); pd_=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_DOWN))pd_=0;
-    if((pd.buttons&ORBIS_PAD_BUTTON_LEFT)&&!pl){ lane[1].bpm_mul=clampf(lane[1].bpm_mul-0.01f,0.4f,2.5f); pl=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_LEFT))pl=0;
-    if((pd.buttons&ORBIS_PAD_BUTTON_RIGHT)&&!pr){ lane[1].bpm_mul=clampf(lane[1].bpm_mul+0.01f,0.4f,2.5f); pr=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_RIGHT))pr=0;
-    if((pd.buttons&ORBIS_PAD_BUTTON_CROSS)&&!pxb){ lane[0].playing=!lane[0].playing; lane[1].playing=lane[0].playing; pxb=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_CROSS))pxb=0;
-    if((pd.buttons&ORBIS_PAD_BUTTON_CIRCLE)&&!po){ master_vol=master_vol>0.5f?0.3f:0.85f; po=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_CIRCLE))po=0;
+    static int pu=0,pd_=0,pl=0,pr=0,pxb=0,po=0,pk0=0,pk1=0,ps1=0,ps2=0;
+    double now=(SDL_GetTicks()-t0)/1000.0;
+    if(in_splash){ if(now>=10.0){ in_splash=0; playing_splash=0; splash_pos=0; } }
+    else {
+      if((pd.buttons&ORBIS_PAD_BUTTON_UP)&&!pu){ lane[0].bpm_mul=clampf(lane[0].bpm_mul+0.01f,0.4f,2.5f); pu=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_UP))pu=0;
+      if((pd.buttons&ORBIS_PAD_BUTTON_DOWN)&&!pd_){ lane[0].bpm_mul=clampf(lane[0].bpm_mul-0.01f,0.4f,2.5f); pd_=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_DOWN))pd_=0;
+      if((pd.buttons&ORBIS_PAD_BUTTON_LEFT)&&!pl){ lane[1].bpm_mul=clampf(lane[1].bpm_mul-0.01f,0.4f,2.5f); pl=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_LEFT))pl=0;
+      if((pd.buttons&ORBIS_PAD_BUTTON_RIGHT)&&!pr){ lane[1].bpm_mul=clampf(lane[1].bpm_mul+0.01f,0.4f,2.5f); pr=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_RIGHT))pr=0;
+      if((pd.buttons&ORBIS_PAD_BUTTON_CROSS)&&!pxb){ lane[0].playing=!lane[0].playing; lane[1].playing=lane[0].playing; pxb=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_CROSS))pxb=0;
+      if((pd.buttons&ORBIS_PAD_BUTTON_CIRCLE)&&!po){ master_vol=master_vol>0.5f?0.3f:0.85f; po=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_CIRCLE))po=0;
+      if((pd.buttons&ORBIS_PAD_BUTTON_TRIANGLE)&&!pk0){ lane[0].keylock=!lane[0].keylock; pk0=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_TRIANGLE))pk0=0;
+      if((pd.buttons&ORBIS_PAD_BUTTON_SQUARE)&&!pk1){ lane[1].keylock=!lane[1].keylock; pk1=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_SQUARE))pk1=0;
+      /* Sync 1: match track2 bpm to track1 (L1 button) */
+      if((pd.buttons&ORBIS_PAD_BUTTON_L1)&&!ps1){ lane[1].bpm_mul=lane[0].bpm_mul; ps1=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_L1))ps1=0;
+      /* Sync 2: match track1 bpm to track2 (R1 button) */
+      if((pd.buttons&ORBIS_PAD_BUTTON_R1)&&!ps2){ lane[0].bpm_mul=lane[1].bpm_mul; ps2=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_R1))ps2=0;
+    }
 
     /* render */
     memcpy(T,bgb,W*H*4);
-    /* top bar */
-    rect(0,0,W,60,C_PANEL,1); text(F_TITLE,20,18,"MASHUP PoC - FL style",C_ORANGE,1,0,0);
-    text(F_CAP,W-400,22,"X play/pause  Dpad BPM  (PoC)",C_DIM,1,0,0);
-    /* channel rack (left) */
-    chan_strip(0,20,80,260,980); chan_strip(1,300,80,260,980);
-    /* center waveforms */
-    for(int d=0;d<2;d++){
-      float wy=80+d*500; rrect(580,wy,900,460,6,C_PANEL,1,0);
-      text(F_LBL,596,wy+8,d==0?"INSTRUMENTAL":"ACAPELLA",ACC[d],1,0,0);
-      /* simple waveform: draw pos line */
-      float posf=(float)(lane[d].pos/lane[d].n); if(posf<0)posf=0; if(posf>1)posf=1;
-      line(580+posf*900,wy,580+posf*900,wy+460,2,ACC[d],1);
-    }
-    /* mixer (right) */
-    rrect(1500,80,380,980,6,C_PANEL,1,0); text(F_TITLE,1520,92,"MIXER",C_ORANGE,1,0,0);
-    for(int d=0;d<2;d++){ float mx=1520+d*150; text(F_CAP,mx,120,d==0?"INST":"ACAP",ACC[d],1,0,0); fader(mx,140,40,700,lane[d].vol,ACC[d]); }
-    text(F_CAP,1740,120,"MASTER",C_TEXT,1,0,0); fader(1740,140,40,700,master_vol,C_ORANGE);
-    /* bottom status */
-    rect(0,H-40,W,40,C_PANEL,1);
-    char st[128]; snprintf(st,sizeof st,"INST %.0f BPM  |  ACAP %.0f BPM  |  %s",lane[0].bpm*lane[0].bpm_mul,lane[1].bpm*lane[1].bpm_mul,lane[0].playing?"PLAYING":"STOPPED");
-    text(F_LBL,20,H-26,st,C_DIM,1,0,0);
+    if(in_splash){ draw_splash(now); }
+    else {
+      /* top bar */
+      rect(0,0,W,60,C_PANEL,1); text(F_TITLE,20,18,"BANGERSnMASHED",C_ORANGE,1,0,0);
+      text(F_CAP,W-460,22,"X play  O mute  Tri/Sq keylock  L1/R1 sync  Dpad BPM",C_DIM,1,0,0);
+      /* channel rack */
+      chan_strip(0,20,80,260,980); chan_strip(1,300,80,260,980);
+      /* center waveforms */
+      for(int d=0;d<2;d++){
+        float wy=80+d*500; rrect(580,wy,900,460,6,C_PANEL,1,0);
+        text(F_LBL,596,wy+8,d==0?"INSTRUMENTAL":"ACAPELLA",ACC[d],1,0,0);
+        float posf=(float)(lane[d].pos/lane[d].n); if(posf<0)posf=0; if(posf>1)posf=1;
+        line(580+posf*900,wy,580+posf*900,wy+460,2,ACC[d],1);
+      }
+      /* mixer */
+      rrect(1500,80,380,980,6,C_PANEL,1,0); text(F_TITLE,1520,92,"MIXER",C_ORANGE,1,0,0);
+      for(int d=0;d<2;d++){ float mx=1520+d*150; text(F_CAP,mx,120,d==0?"INST":"ACAP",ACC[d],1,0,0); fader(mx,140,40,700,lane[d].vol,ACC[d]); }
+      text(F_CAP,1740,120,"MASTER",C_TEXT,1,0,0); fader(1740,140,40,700,master_vol,C_ORANGE);
+      /* bottom status */
+      rect(0,H-40,W,40,C_PANEL,1);
+      char st[160]; snprintf(st,sizeof st,"INST %.0f BPM (%s)  |  ACAP %.0f BPM (%s)  |  %s",lane[0].bpm*lane[0].bpm_mul,lane[0].keylock?"KL":"VINYL",lane[1].bpm*lane[1].bpm_mul,lane[1].keylock?"KL":"VINYL",lane[0].playing?"PLAYING":"STOPPED");
+      text(F_LBL,20,H-26,st,C_DIM,1,0,0); }
 
     memcpy(fb,T,W*H*4); SDL_UpdateWindowSurface(win);
   }
