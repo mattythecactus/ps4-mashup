@@ -137,6 +137,19 @@ static void build_waveform(Lane*ln){ if(!ln->pcm||ln->n<2)return; int cols=900; 
   for(int c=0;c<cols;c++){ long s=(long)c*ln->n/cols; long e=(long)(c+1)*ln->n/cols; if(e>s+1)e=s+1; if(e>ln->n)e=ln->n;
     float mn=0,mx=0; for(long i=s;i<e && i<ln->n-1;i++){ float v=(ln->pcm[i*2]+ln->pcm[i*2+1])*0.5f/32768.0f; if(v<mn)mn=v; if(v>mx)mx=v; }
     ln->wmin[c]=mn; ln->wmax[c]=mx; } }
+/* lightweight BPM detector (autocorrelation on energy envelope) */
+static float detect_bpm(int16_t*pcm, long n, int rate){
+  if(!pcm||n<rate) return 120.0f;
+  int bs=rate/100; if(bs<1)bs=1; int nb=(int)(n/bs); if(nb<100) return 120.0f;
+  if(nb>9000) nb=9000;
+  float*env=calloc(nb,sizeof(float)); float lp=0,lp2=0,al=1-expf(-2*PI*220.0f/rate),ah=1-expf(-2*PI*2200.0f/rate);
+  float prev=0;
+  for(int b=0;b<nb;b++){ float el=0,em=0; for(int i=0;i<bs;i++){ long s=(long)b*bs+i; if(s>=n-1)break; float x=(pcm[s*2]+pcm[s*2+1])*(0.5f/32768.0f);
+      lp+=al*(x-lp); lp2+=ah*(x-lp2); float mi=lp2-lp; el+=lp*lp; em+=mi*mi; }
+    float e=sqrtf(el/bs)*2+sqrtf(em/bs); float d=e-prev; env[b]=d>0?d:0; prev=e; }
+  float best=0,bb=120; for(float bp=70;bp<=180;bp+=0.5f){ float lag=6000.0f/bp,s=0; for(int i=0;i+2*(int)lag+1<nb;i+=1){ float j=i+lag; int ji=(int)j; float f=j-ji; if(ji+1>=nb)break; s+=env[i]*(env[ji]*(1-f)+env[ji+1]*f); } if(s>best){best=s;bb=bp;} }
+  if(bb<88) bb*=2; else if(bb>178) bb/=2;
+  free(env); return roundf(bb*10)/10.0f; }
 static void write_wav(const char*path, int16_t*pcm, long frames, int rate){
   FILE*f=fopen(path,"wb"); if(!f)return;
   /* RIFF header */
@@ -152,6 +165,7 @@ static void write_wav(const char*path, int16_t*pcm, long frames, int rate){
 /* track browser */
 #define MAXT 512
 static char inst_paths[MAXT][512], acap_paths[MAXT][512], drum_paths[MAXT][512];
+static float inst_bpm[MAXT], acap_bpm[MAXT], drum_bpm[MAXT];
 static int ninst=0, nacap=0, ndrum=0;
 static int browser_open=0, browser_sel_inst=0, browser_sel_acap=0, browser_col=0; /* 0=inst,1=acap */
 static void scan_dir(const char*dir,int depth){
@@ -164,16 +178,21 @@ static void scan_dir(const char*dir,int depth){
       int is_acap = (strcasestr(dir,"ccapella")||strcasestr(dir,"acapella")||strcasestr(p,"acapella"))?1:0;
       int is_drum = (strcasestr(dir,"drum")||strcasestr(p,"drum"))?1:0;
       int is_inst = (strcasestr(dir,"nstrumental")||strcasestr(dir,"beat"))?1:0;
-      if(is_acap && nacap<MAXT){ snprintf(acap_paths[nacap],512,"%s",p); nacap++; }
-      else if(is_drum && ndrum<MAXT){ snprintf(drum_paths[ndrum],512,"%s",p); ndrum++; }
-      else if(is_inst && ninst<MAXT){ snprintf(inst_paths[ninst],512,"%s",p); ninst++; }
-      else if(ninst<MAXT){ snprintf(inst_paths[ninst],512,"%s",p); ninst++; } /* default to inst */ } } }
+      /* decode to detect BPM */
+      long n; int sr; int16_t*pcm=decode(p,&n,&sr);
+      float bpm = pcm ? detect_bpm(pcm,n,sr) : 120.0f;
+      if(pcm) free(pcm);
+      if(is_acap && nacap<MAXT){ snprintf(acap_paths[nacap],512,"%s",p); acap_bpm[nacap]=bpm; nacap++; }
+      else if(is_drum && ndrum<MAXT){ snprintf(drum_paths[ndrum],512,"%s",p); drum_bpm[ndrum]=bpm; ndrum++; }
+      else if(is_inst && ninst<MAXT){ snprintf(inst_paths[ninst],512,"%s",p); inst_bpm[ninst]=bpm; ninst++; }
+      else if(ninst<MAXT){ snprintf(inst_paths[ninst],512,"%s",p); inst_bpm[ninst]=bpm; ninst++; } /* default to inst */ } } }
   closedir(dd); }
 static void load_track(int lane_idx, const char*path){
   long n; int sr; int16_t*p=decode(path,&n,&sr); if(!p)return;
   if(lane[lane_idx].pcm) free(lane[lane_idx].pcm);
   lane[lane_idx].pcm=p; lane[lane_idx].n=n; lane[lane_idx].rate=sr;
-  lane[lane_idx].vol=0.9f; lane[lane_idx].bpm_mul=1.0f; lane[lane_idx].playing=0; lane[lane_idx].keylock=1; lane[lane_idx].bpm=120;
+  lane[lane_idx].vol=0.9f; lane[lane_idx].bpm_mul=1.0f; lane[lane_idx].playing=0; lane[lane_idx].keylock=1;
+  lane[lane_idx].bpm=detect_bpm(p,n,sr);
   const char*b=strrchr(path,'/'); b=b?b+1:path; char nm[128]; snprintf(nm,sizeof nm,"%s",b); char*d=strrchr(nm,'.'); if(d)*d=0;
   snprintf(lane[lane_idx].title,sizeof lane[lane_idx].title,"%s",nm);
   build_waveform(&lane[lane_idx]); }
@@ -259,8 +278,14 @@ static void draw_browser(void){
       int isSel=(i==selv);
       if(isSel) rect((int)cx+4,(int)y-2,(int)cw-8,16,C_LINE,1);
       const char*b=strrchr(paths[col][i],'/'); b=b?b+1:paths[col][i];
-      char nm[56]; snprintf(nm,sizeof nm,"%s",b); char*d=strrchr(nm,'.'); if(d)*d=0;
+      char nm[48]; snprintf(nm,sizeof nm,"%s",b); char*d=strrchr(nm,'.'); if(d)*d=0;
+      /* trim name if too long */
+      if(strlen(nm)>28){ nm[25]='.'; nm[26]='.'; nm[27]='.'; nm[28]=0; }
       text(F_CAP,cx+8,y,nm,isSel?C_TEXT:C_DIM,1,0,0);
+      /* BPM */
+      float*bpms=(col==0)?acap_bpm:(col==1)?inst_bpm:drum_bpm;
+      char bs[16]; snprintf(bs,sizeof bs,"%.0f",bpms[i]);
+      text(F_CAP,cx+cw-36,y,bs,isSel?C_ORANGE:C_DIM,1,1,0);
     }
     char info[64]; snprintf(info,sizeof info,"%d tracks",cnt[col]); text(F_CAP,cx+12,H-110,info,C_DIM,1,0,0);
   }
