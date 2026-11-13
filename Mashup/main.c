@@ -235,7 +235,7 @@ static void draw_splash(double t){
     text_c(F_HERO,W/2,H/2+0,"n MASHED",C_TEXT,clampf(p*4-0.2f,0,1),0,2);
     const char*arts[]={"Deadmau5","Skrillex","David Guetta","Mashd N Kutcher"};
     for(int i=0;i<4;i++){ float a=clampf(p*5-i*0.4f,0,1); text_c(F_TITLE,W/2,H/2+130+i*34,arts[i],C_DIM,a,0,1); }
-    if(p>0.7f) text_c(F_CAP,W/2,H-50,"Loading...",C_DIM,clampf((p-0.7f)*4,0,1),0,0);
+    if(p>0.7f){ char sl[64]; snprintf(sl,sizeof sl,"Scanning... %d tracks found",ninst+nacap+ndrum); text_c(F_CAP,W/2,H-50,sl,C_DIM,clampf((p-0.7f)*4,0,1),0,0); }
     rrect(W/2-200,H-30,400,6,3,C_LINE,1,0); rrect(W/2-200,H-30,400*p,6,3,C_ORANGE,1,0);
   }
 }
