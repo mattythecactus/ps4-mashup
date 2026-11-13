@@ -132,18 +132,32 @@ static int16_t*decode(const char*path,long*n,int*sr){
 
 static float splash_audio[OUTSR*10*2];
 static void gen_splash_audio(void){
-  /* 0-4s: low hum; 4-10s: kick + pad */
+  /* 0-4s: low hum + strike at 3s; 4-10s: DnB remix sting (GTA SA/V vibe) */
   for(int i=0;i<OUTSR*10;i++){
     float t=i/(float)OUTSR; float l=0,r=0;
-    if(t<4.0f){ l=r=0.05f*sinf(2*PI*55*t)*expf(-t*0.3f); }
-    else {
-      float bt=t-4.0f; int beat=(int)(bt*2.0f); float phase=bt*2.0f-beat;
-      /* kick */
-      if(phase<0.12f){ float f=150*powf(0.3f,phase/0.12f); l=r=0.6f*sinf(2*PI*f*phase)*expf(-phase*12); }
-      /* pad chord A minor: A3 C4 E4 */
-      float pad=0.15f*(sinf(2*PI*220*t)+sinf(2*PI*261.63*t)+sinf(2*PI*329.63*t))*0.333f;
-      float env=clampf((t-4.0f)*2,0,1)*clampf((10.0f-t)*2,0,1);
-      l+=pad*env; r+=pad*env;
+    if(t<4.0f){
+      l=r=0.06f*sinf(2*PI*55*t)*expf(-t*0.2f);
+      /* strike at 3.0s */
+      if(t>=2.9f && t<3.2f){ float p=t-2.9f; l=r+=0.5f*sinf(2*PI*880*p)*expf(-p*8); }
+    } else {
+      float bt=t-4.0f;
+      /* DnB breakbeat ~174 BPM */
+      float bpm=174.0f; float beatlen=60.0f/bpm; float phase=fmodf(bt,beatlen);
+      /* kick on 1 and 3 */
+      int beatidx=(int)(bt/beatlen);
+      if((beatidx%2==0) && phase<0.08f){ float p=phase; l=r+=0.7f*sinf(2*PI*60*p)*expf(-p*20); }
+      /* snare on 2 and 4 */
+      if((beatidx%2==1) && phase<0.06f){ float p=phase; l=r+=0.5f*((float)rand()/RAND_MAX*2-1)*expf(-p*25); }
+      /* hi-hat 16ths */
+      float hhphase=fmodf(bt,beatlen/4.0f);
+      if(hhphase<0.03f){ float p=hhphase; l=r+=0.25f*((float)rand()/RAND_MAX*2-1)*expf(-p*40); }
+      /* heavy 808 bass */
+      float bassf=55.0f; l+=0.4f*sinf(2*PI*bassf*bt)*expf(-fmodf(bt,beatlen)*3); r+=0.4f*sinf(2*PI*bassf*bt)*expf(-fmodf(bt,beatlen)*3);
+      /* synth stab (GTA-ish) every 2 beats */
+      float stabphase=fmodf(bt,beatlen*2);
+      if(stabphase<0.15f){ float p=stabphase; float stab=0.3f*(sinf(2*PI*440*p)+sinf(2*PI*554.37*p))*0.5f*expf(-p*5); l+=stab; r+=stab; }
+      float env=clampf((t-4.0f)*4,0,1)*clampf((10.0f-t)*4,0,1);
+      l*=env; r*=env;
     }
     splash_audio[i*2]=l; splash_audio[i*2+1]=r; } }
 
@@ -196,34 +210,48 @@ static void scan_dir(const char*dir,int src,int depth){
 static double splash_t=0; static int in_splash=1;
 static void draw_splash(double t){
   /* background gradient */
-  for(int y=0;y<H;y++){ uint32_t c=(uint32_t)(0x080808 + (int)(y*0.02)); for(int x=0;x<W;x++) T[y*W+x]=c; }
+  for(int y=0;y<H;y++){ uint32_t c=(uint32_t)(0x060608 + (int)(y*0.03)); for(int x=0;x<W;x++) T[y*W+x]=c; }
   if(t<4.0){
-    /* PS4 logo + jailbreak animation */
+    /* PS4 logo + jailbreak "stikethru" animation */
     float p=t/4.0f;
     /* PS4 logo text */
-    text_c(F_BIG,W/2,H/2-60,"PLAYSTATION 4",C_PSBLUE,clampf(p*2,0,1),0,2);
-    text_c(F_LBL,W/2,H/2+20,"JAILBREAK",C_DIM,clampf((t-0.5f)*2,0,1),0,2);
-    /* animated unlock: a lock shape that opens */
-    float cx=W/2,cy=H/2+120; float ang=clampf((t-1.0f)*1.5f,0,1)*1.2f;
-    /* shackle */
-    float r=40; for(float a=PI*0.3f; a<PI*1.7f-ang; a+=0.02f){
-      int x=(int)(cx+cosf(a)*r), y=(int)(cy-20+sinf(a)*r); if(x>=0&&x<W&&y>=0&&y<H) T[y*W+x]=C_ORANGE; }
-    /* lock body */
-    rrect(cx-35,cy+10,70,50,6,C_ORANGE,clampf((t-0.3f)*3,0,1),0);
-    if(t>2.5f){ text_c(F_CAP,W/2,H-80,"UNLOCKED",C_GREEN,clampf((t-2.5f)*2,0,1),0,2); }
+    float a1=clampf(p*2.5f,0,1);
+    text_c(F_HERO,W/2,H/2-40,"PLAYSTATION 4",C_PSBLUE,a1,0,2);
+    /* stikethru: red strike-through line sweeps across at t=1.5s */
+    if(t>1.5f){
+      float sp=clampf((t-1.5f)*2.0f,0,1);
+      int lx=(int)(W/2-400), rx=(int)(W/2-400+800*sp);
+      line(lx,H/2-40,rx,H/2-40,6,C_RED,1);
+      /* second line for thickness */
+      line(lx,H/2-34,rx,H/2-34,4,C_RED,0.7f);
+    }
+    /* rewrite text after strike (t>2.2s) */
+    if(t>2.2f){
+      float a2=clampf((t-2.2f)*3,0,1);
+      /* cross out "PLAYSTATION 4" fully by red overlay */
+      rect(W/2-420,H/2-90,840,120,C_RED,0.18f*a2);
+      text_c(F_HERO,W/2,H/2-40,"JAILBROKEN PS4",C_RED,a2,0,2);
+    }
+    if(t>3.0f){
+      float a3=clampf((t-3.0f)*2,0,1);
+      text_c(F_BIG,W/2,H/2+80,"FUUUUUUUUUUUUUUCK YEAH!!",C_ORANGE,a3,0,2);
+    }
+    /* scanline flicker */
+    if((int)(t*20)%2==0){ rect(0,0,W,H,C_RED,0.02f); }
   } else {
-    /* App splash: artist theme */
+    /* App splash: artist theme, 6s */
     float p=(t-4.0)/6.0f;
-    /* animated background pulse */
-    float pulse=0.5f+0.5f*sinf(t*3.0f);
-    for(int i=0;i<8;i++){ float a=i*PI/4+t*0.5f; int x=(int)(W/2+cosf(a)*300*pulse); int y=(int)(H/2+sinf(a)*200*pulse);
-      circle(x,y,60+i*8,C_ORANGE,0.15f*(1-p),0); }
-    text_c(F_HERO,W/2,H/2-80,"BANGERS",C_ORANGE,clampf(p*3,0,1),0,2);
-    text_c(F_HERO,W/2,H/2+10,"n MASHED",C_TEXT,clampf(p*3-0.3f,0,1),0,2);
-    /* artist names */
+    float pulse=0.5f+0.5f*sinf(t*4.0f);
+    for(int i=0;i<10;i++){ float a=i*PI/5+t*0.7f; int x=(int)(W/2+cosf(a)*320*pulse); int y=(int)(H/2+sinf(a)*220*pulse);
+      circle(x,y,40+i*6,C_ORANGE,0.12f*(1-p*0.5f),0); }
+    text_c(F_HERO,W/2,H/2-90,"BANGERS",C_ORANGE,clampf(p*4,0,1),0,2);
+    text_c(F_HERO,W/2,H/2+0,"n MASHED",C_TEXT,clampf(p*4-0.2f,0,1),0,2);
     const char*arts[]={"Deadmau5","Skrillex","David Guetta","Mashd N Kutcher"};
-    for(int i=0;i<4;i++){ float a=clampf(p*4-i*0.5f,0,1); text_c(F_TITLE,W/2,H/2+120+i*36,arts[i],C_DIM,a,0,1); }
-    if(p>0.8f) text_c(F_CAP,W/2,H-60,"Loading...",C_DIM,clampf((p-0.8f)*5,0,1),0,0);
+    for(int i=0;i<4;i++){ float a=clampf(p*5-i*0.4f,0,1); text_c(F_TITLE,W/2,H/2+130+i*34,arts[i],C_DIM,a,0,1); }
+    if(p>0.7f) text_c(F_CAP,W/2,H-50,"Loading tracks...",C_DIM,clampf((p-0.7f)*4,0,1),0,0);
+    /* progress bar */
+    rrect(W/2-200,H-30,400,6,3,C_LINE,1,0);
+    rrect(W/2-200,H-30,400*p,6,3,C_ORANGE,1,0);
   }
 }
 
