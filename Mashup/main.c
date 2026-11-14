@@ -215,6 +215,7 @@ static void write_wav(const char*path, int16_t*pcm, long frames, int rate){
 static char inst_paths[MAXT][512], acap_paths[MAXT][512], drum_paths[MAXT][512];
 static float inst_bpm[MAXT], acap_bpm[MAXT], drum_bpm[MAXT];
 static int ninst=0, nacap=0, ndrum=0;
+static volatile int scan_done=0;   /* set once the library scan has actually finished */
 static int browser_open=0, browser_sel_inst=0, browser_sel_acap=0, browser_col=0; /* 0=inst,1=acap */
 static int scan_files=0;
 static void scan_progress(void){
@@ -288,18 +289,45 @@ static void draw_splash(double t){
     text_c(F_HERO,W/2,H/2+0,"n MASHED",C_TEXT,clampf(p*6-0.15f,0,1),0,2);
     const char*arts[]={"Deadmau5","Skrillex","David Guetta","Mashd N Kutcher"};
     for(int i=0;i<4;i++){ float a=clampf(p*8-i*0.3f,0,1); text_c(F_TITLE,W/2,H/2+130+i*34,arts[i],C_DIM,a,0,1); }
-    if(p>0.5f){ char sl[64]; snprintf(sl,sizeof sl,"Scanning... %d tracks found",ninst+nacap+ndrum); text_c(F_CAP,W/2,H-50,sl,C_DIM,clampf((p-0.5f)*3,0,1),0,0); }
+    if(p>0.5f){ char sl[64];
+      /* the library scan already ran (with its own progress screen) before this intro,
+         so report the real result rather than a fake in-progress count */
+      if(scan_done) snprintf(sl,sizeof sl,"%d tracks loaded",ninst+nacap+ndrum);
+      else snprintf(sl,sizeof sl,"Preparing library...");
+      text_c(F_CAP,W/2,H-50,sl,C_DIM,clampf((p-0.5f)*3,0,1),0,0); }
     rrect(W/2-200,H-30,400,6,3,C_LINE,1,0); rrect(W/2-200,H-30,400*p,6,3,C_ORANGE,1,0);
   }
 }
 
 /* ---------- helpers ---------- */
+/* raised panel: fill + 1px inner top highlight + darker bottom edge */
+static void panel(float x,float y,float w,float h,float r,uint32_t c){
+  rrect(x,y,w,h,r,c,1,0);
+  float ix=x+r+2, iw=w-2*(r+2); if(iw<4){ ix=x+2; iw=w-4; }
+  if(iw>0){ rect((int)ix,(int)(y+1),(int)iw,1,C_LINE,0.55f);
+            rect((int)ix,(int)(y+h-2),(int)iw,1,0x000000,0.40f); } }
+/* pill-shaped key hint (draws only - never binds a control). returns next x */
+static float hint(float x,float y,const char*key,const char*label){
+  float kw=text_w(F_CAP,key,0,0.5f), pw=kw+18; if(pw<32)pw=32;
+  rrect(x,y,pw,22,11,C_PANEL2,1,0);
+  rrect(x,y,pw,22,11,C_LINE,0.9f,1);
+  text_c(F_CAP,x+pw*0.5f,y+5,key,C_TEXT,1,0,0.5f);
+  text(F_CAP,x+pw+8,y+5,label,C_DIM,1,0,0);
+  return x+pw+8+text_w(F_CAP,label,0,0)+18; }
+/* status bar group: small dim caps label, coloured number, dim unit */
+static float statgrp(float x,float y,const char*lbl,const char*val,const char*unit,uint32_t vc){
+  text(F_CAP,x,y,lbl,C_DIM,1,0,0.5f); x+=text_w(F_CAP,lbl,0,0.5f)+8;
+  text(F_LBL,x,y-3,val,vc,1,0,0); x+=text_w(F_LBL,val,0,0)+6;
+  if(unit&&*unit){ text(F_CAP,x,y,unit,C_MUTE,1,0,0.5f); x+=text_w(F_CAP,unit,0,0.5f); }
+  return x+30; }
 static void fader(float x,float y,float w,float h,float v,uint32_t col){
   rrect(x,y,w,h,4,C_PANEL2,1,0); rrect(x,y+h*(1-v),w,h*v,4,col,1,0);
   rrect(x-2,y+h*(1-v)-6,w+4,12,3,C_TEXT,1,0); }
 static void chan_strip(int d,float x,float y,float w,float h){
   Lane*ln=&lane[d]; uint32_t col=ACC[d];
-  rrect(x,y,w,h,6,C_PANEL,1,0); rrect(x,y,w,24,6,col,1,0);
+  panel(x,y,w,h,6,C_PANEL);
+  rrect(x+1,y+1,w-2,24,5,col,1,0);
+  rect((int)x+8,(int)(y+26),(int)(w-16),1,C_LINE,0.45f);
   text(F_LBL,x+8,y+5,d==0?"INSTRUMENTAL":"ACAPELLA",C_BG,1,0,0);
   rrect(x+8,y+32,40,22,4,ln->vol>0?C_GREEN:C_RED,1,0); text(F_CAP,x+14,y+37,ln->vol>0?"ON":"MUTE",C_BG,1,0,0);
   text(F_CAP,x+8,y+62,"VOL",C_DIM,1,0,0); fader(x+8,y+78,20,h-120,ln->vol,col);
@@ -311,50 +339,71 @@ static void chan_strip(int d,float x,float y,float w,float h){
 static void draw_browser(void){
   /* overlay */
   rect(0,0,W,H,C_BG,0.85f);
-  rrect(100,80,W-200,H-160,12,C_PANEL,1,0);
-  text(F_TITLE,140,96,"TRACK BROWSER",C_ORANGE,1,0,0);
-  text(F_CAP,W-420,100,"Opts=close  R-stick nav  Cross=load  Tri=rename",C_DIM,1,0,0);
+  panel(100,80,W-200,H-160,12,C_PANEL);
+  rect(100,80,W-200,1,C_LINE,0.6f);
+  text(F_TITLE,140,92,"TRACK BROWSER",C_ORANGE,1,0,0);
+  { float hx=350;
+    hx=hint(hx,94,"R-Stick","navigate");
+    hx=hint(hx,94,"Cross","load");
+    hx=hint(hx,94,"Tri","rename");
+    hx=hint(hx,94,"Options","close"); }
   /* three columns */
   const char*hdr[3]={"A - ACCAPELLAS","B - INSTRUMENTALS","D - DRUMS"};
   int*sel[3]={&browser_sel_acap,&browser_sel_inst,&browser_sel_drum};
   int cnt[3]={nacap,ninst,ndrum};
   char (*paths[3])[512]={acap_paths,inst_paths,drum_paths};
+  const uint32_t ACCC[3]={ACC[1],ACC[0],C_ORANGE2}; /* acapellas, instrumentals, drums */
   for(int col=0;col<3;col++){
     float cx=140+col*(W-280)/3.0f; float cw=(W-280)/3.0f-16;
     rrect(cx,140,cw,H-260,6,C_PANEL2,1,0);
-    text(F_LBL,cx+12,150,hdr[col],col==browser_col?C_ORANGE:C_DIM,1,0,0);
+    text(F_LBL,cx+12,150,hdr[col],col==browser_col?ACCC[col]:C_DIM,1,0,0);
+    if(col==browser_col){ float hw=text_w(F_LBL,hdr[col],0,0); rect((int)cx+12,167,(int)hw,2,ACCC[col],0.85f); }
     int start=0; int selv=*sel[col];
     if(selv>14) start=selv-14;
     int end=start+28; if(end>cnt[col])end=cnt[col];
     for(int i=start;i<end;i++){
       float y=180+(i-start)*18;
       int isSel=(i==selv);
-      if(isSel) rect((int)cx+4,(int)y-2,(int)cw-8,16,C_LINE,1);
+      if(isSel){ rrect(cx+4,y-2,cw-8,16,4,ACCC[col],0.18f,0); rect((int)cx+4,(int)y-2,3,16,ACCC[col],1); }
       const char*b=strrchr(paths[col][i],'/'); b=b?b+1:paths[col][i];
       char nm[48]; snprintf(nm,sizeof nm,"%s",b); char*d=strrchr(nm,'.'); if(d)*d=0;
       /* trim name if too long */
       if(strlen(nm)>28){ nm[25]='.'; nm[26]='.'; nm[27]='.'; nm[28]=0; }
-      text(F_CAP,cx+8,y,nm,isSel?C_TEXT:C_DIM,1,0,0);
+      text(F_CAP,cx+12,y,nm,isSel?C_TEXT:C_DIM,1,0,0);
       /* BPM */
       float*bpms=(col==0)?acap_bpm:(col==1)?inst_bpm:drum_bpm;
       char bs[16]; snprintf(bs,sizeof bs,"%.0f",bpms[i]);
-      text(F_CAP,cx+cw-36,y,bs,isSel?C_ORANGE:C_DIM,1,1,0);
+      text(F_CAP,cx+cw-36,y,bs,isSel?ACCC[col]:C_DIM,1,1,0);
+    }
+    if(cnt[col]==0){
+      /* empty state: a new user with no music must not see a blank box */
+      float midy=140+(H-260)/2.0f;
+      const char*empty=(col==0)?"No acapellas":(col==1)?"No instrumentals":"No drums";
+      text_c(F_LBL,cx+cw/2.0f,midy-24,empty,C_DIM,1,0,0);
+      char sub[96]; snprintf(sub,sizeof sub,"Copy files to /data/BANGERSnMASHED/%s",(col==0)?"Acapellas":(col==1)?"Instrumentals":"Drums");
+      text_c(F_CAP,cx+cw/2.0f,midy+8,sub,C_MUTE,1,0,0);
     }
     char info[64]; snprintf(info,sizeof info,"%d tracks",cnt[col]); text(F_CAP,cx+12,H-110,info,C_DIM,1,0,0);
   }
   /* rename overlay */
   if(rename_mode){
-    rrect(W/2-300,H/2-80,600,160,8,C_PANEL,1,0);
-    text(F_TITLE,W/2-280,H/2-60,"RENAME TRACK",C_ORANGE,1,0,0);
-    text(F_CAP,W/2-280,H/2-30,"Up/Down char  Left/Right move  Cross confirm  Sq backspace",C_DIM,1,0,0);
+    panel(W/2-300,H/2-80,600,160,8,C_PANEL);
+    text(F_TITLE,W/2-280,H/2-66,"RENAME TRACK",C_ORANGE,1,0,0);
+    { float hx=W/2-280;
+      hx=hint(hx,H/2-38,"U/D","char");
+      hx=hint(hx,H/2-38,"L/R","move");
+      hx=hint(hx,H/2-38,"Cross","confirm");
+      hx=hint(hx,H/2-38,"Sq","backspace"); }
     /* show rename_buf with cursor */
     char disp[80]; snprintf(disp,sizeof disp,"%s",rename_buf);
-    text(F_MID,W/2-280,H/2+10,disp,C_TEXT,1,0,0);
+    text(F_MID,W/2-280,H/2+6,disp,C_TEXT,1,0,0);
     /* cursor */
     float cw=text_w(F_MID,rename_buf,0,0); /* approximate */
     (void)cw;
-    text(F_MID,W/2-280+rename_pos*12,H/2+10,"_",C_ORANGE,1,0,0);
-    text(F_CAP,W/2-280,H/2+50,"Options=save  Circle=cancel",C_DIM,1,0,0);
+    text(F_MID,W/2-280+rename_pos*12,H/2+6,"_",C_ORANGE,1,0,0);
+    { float hx=W/2-280;
+      hx=hint(hx,H/2+42,"Options","save");
+      hx=hint(hx,H/2+42,"Circle","cancel"); }
   }
 }
 
@@ -423,6 +472,7 @@ int main(int argc,char**argv){
   scan_dir("/data/BANGERSnMASHED/Instrumentals",0);
   scan_dir("/data/BANGERSnMASHED/Acapellas",0);
   scan_dir("/data/BANGERSnMASHED/Drums",0);
+  scan_done=1;
   log_line("scan: done, %d inst / %d acap / %d drum (%d files)",ninst,nacap,ndrum,scan_files);
   /* fallback demo */
   if(!lane[0].pcm){ for(int d=0;d<2;d++){ lane[d].pcm=calloc((size_t)OUTSR*4,2); if(!lane[d].pcm){ log_line("fallback lane%d oom",d); continue; }
@@ -551,13 +601,38 @@ int main(int argc,char**argv){
     if(in_splash){ draw_splash(now); }
     else if(browser_open){ draw_browser(); }
     else {
-      rect(0,0,W,60,C_PANEL,1); text(F_TITLE,20,18,"BANGERSnMASHED",C_ORANGE,1,0,0);
-      text(F_CAP,W-640,22,"Opts=browser  L/R pause 1/2  U/D crossfader  L1/R1 sync  Tri/Sq keylock  R2=cue L2=jump TP=preview",C_DIM,1,0,0);
-    if(preview_mode) text(F_CAP,20,62,"PREVIEW MODE (silent) - Dpad scrubs",C_YELLOW,1,0,0);
+      rect(0,0,W,64,C_PANEL,1); rect(0,63,W,1,C_LINE,0.6f);
+      rect(12,13,6,26,C_ORANGE,1);
+      text(F_TITLE,26,10,"BANGERSnMASHED",C_ORANGE,1,0,0);
+      { char vb[16]; snprintf(vb,sizeof vb,"v0.20");
+        text(F_CAP,W-20-text_w(F_CAP,vb,0,0),16,vb,C_DIM,1,0,0); }
+      /* key hints: these mirror the real bindings exactly (no invented controls) */
+      { float hx=26;
+        hx=hint(hx,38,"D-Pad L/R","pause 1/2");
+        hx=hint(hx,38,"D-Pad U/D","xfader");
+        hx=hint(hx,38,"L-Stick","fine xfader");
+        hx=hint(hx,38,"Cross","play/pause");
+        hx=hint(hx,38,"L1","sync acap");
+        hx=hint(hx,38,"R1","sync inst");
+        hx=hint(hx,38,"R2","cue");
+        hx=hint(hx,38,"L2","jump");
+        hx=hint(hx,38,"Options","browser");
+        hx=hint(hx,38,"Share","record"); }
+    if(preview_mode) text(F_CAP,20,68,"PREVIEW MODE (silent) - Dpad scrubs",C_YELLOW,1,0,0);
       chan_strip(0,20,80,260,980); chan_strip(1,300,80,260,980);
       for(int d=0;d<2;d++){
-        float wy=80+d*500; rrect(580,wy,900,460,6,C_PANEL,1,0);
+        float wy=80+d*500;
+        panel(580,wy,900,460,6,C_PANEL);
+        /* playing lane gets an accent border, stopped lane stays neutral */
+        rrect(580,wy,900,460,6,lane[d].playing?ACC[d]:C_LINE,lane[d].playing?0.9f:0.5f,1);
         text(F_LBL,596,wy+8,d==0?"INSTRUMENTAL":"ACAPELLA",ACC[d],1,0,0);
+        { int rate=lane[d].rate>0?lane[d].rate:OUTSR;
+          char tm[32]; long el=(long)(lane[d].pos/rate), tt=(long)(lane[d].n/rate);
+          if(el<0)el=0; if(tt<0)tt=0;
+          snprintf(tm,sizeof tm,"%ld:%02ld / %ld:%02ld",el/60,el%60,tt/60,tt%60);
+          text(F_CAP,580+900-text_w(F_CAP,tm,0,0)-16,wy+9,tm,C_DIM,1,0,0); }
+        /* faint beat grid (8 divisions) behind the waveform */
+        for(int g=1;g<8;g++){ int gx=580+g*112; line(gx,wy+24,gx,wy+456,1,C_LINE,0.22f); }
         if(lane[d].wmin){ for(int c=0;c<900;c++){ float mn=lane[d].wmin[c], mx=lane[d].wmax[c];
           int y1=(int)(wy+230 - mx*200); int y2=(int)(wy+230 - mn*200);
           if(y1>wy+455)y1=wy+455; if(y2>wy+455)y2=wy+455; if(y1<wy+5)y1=wy+5; if(y2<wy+5)y2=wy+5;
@@ -570,17 +645,36 @@ int main(int argc,char**argv){
         /* VU meter */
         float v=lane[d].vu; if(v>1)v=1; rrect(580,wy+462,900,6,2,C_PANEL2,1,0); rrect(580,wy+462,900*v,6,2,ACC[d],1,0);
       }
-      rrect(1500,80,380,980,6,C_PANEL,1,0); text(F_TITLE,1520,92,"MIXER",C_ORANGE,1,0,0);
-      for(int d=0;d<2;d++){ float mx=1520+d*150; text(F_CAP,mx,120,d==0?"INST":"ACAP",ACC[d],1,0,0); fader(mx,140,40,700,lane[d].vol,ACC[d]); }
-      text(F_CAP,1740,120,"MASTER",C_TEXT,1,0,0); fader(1740,140,40,700,master_vol,C_ORANGE);
-      text(F_CAP,1520,860,"CROSSFADER (Dpad U/D fine, L/R adjust)",C_DIM,1,0,0);
-      rrect(1520,880,340,24,4,C_PANEL2,1,0);
-      float cxp=1520+170+xf*150; rrect(cxp-8,876,16,32,4,C_ORANGE,1,0);
-      text(F_CAP,1520,910,"INST",ACC[0],1,0,0); text(F_CAP,1830,910,"ACAP",ACC[1],1,0,0);
-      rect(0,H-40,W,40,C_PANEL,1);
-      char st[200]; snprintf(st,sizeof st,"INST %.0f BPM (%s)  |  ACAP %.0f BPM (%s)  |  MIX %.0f%%  |  %s",lane[0].bpm*lane[0].bpm_mul,lane[0].keylock?"KL":"VINYL",lane[1].bpm*lane[1].bpm_mul,lane[1].keylock?"KL":"VINYL",(xf+1)*50,lane[0].playing?"PLAYING":"STOPPED");
-      text(F_LBL,20,H-26,st,C_DIM,1,0,0);
-      if(recording){ text(F_LBL,W-120,H-26,"REC",C_RED,1,0,0); rrect(W-130,H-30,10,10,5,C_RED,1,0); }
+      panel(1500,80,380,980,6,C_PANEL); text(F_TITLE,1520,92,"MIXER",C_ORANGE,1,0,0);
+      { const char*nm[3]={"INST","ACAP","MASTER"}; float vals[3]={lane[0].vol,lane[1].vol,master_vol};
+        uint32_t cols[3]={ACC[0],ACC[1],C_ORANGE};
+        for(int i=0;i<3;i++){ float ccx=1520+56.6f+i*113.3f; float fx=ccx-18;
+          text_c(F_CAP,ccx,118,nm[i],cols[i],1,0,0);
+          fader(fx,140,36,700,vals[i],cols[i]);
+          char vv[8]; snprintf(vv,sizeof vv,"%.0f%%",vals[i]*100);
+          text_c(F_CAP,ccx,852,vv,C_DIM,1,0,0); } }
+      { float hx=1520;
+        hx=hint(hx,880,"D-Pad U/D","xfader");
+        hx=hint(hx,880,"L-Stick","fine"); }
+      rrect(1520,912,340,24,4,C_PANEL2,1,0);
+      float cxp=1520+170+xf*162; rrect(cxp-8,908,16,32,4,C_ORANGE,1,0);
+      text(F_CAP,1520,948,"INST",ACC[0],1,0,0);
+      text(F_CAP,1860-text_w(F_CAP,"ACAP",0,0),948,"ACAP",ACC[1],1,0,0);
+      rect(0,H-40,W,40,C_PANEL,1); rect(0,H-40,W,1,C_LINE,0.6f);
+      { char v0[16],v1[16],vm[16],vs[16];
+        snprintf(v0,sizeof v0,"%.0f",lane[0].bpm*lane[0].bpm_mul);
+        snprintf(v1,sizeof v1,"%.0f",lane[1].bpm*lane[1].bpm_mul);
+        snprintf(vm,sizeof vm,"%.0f%%",(xf+1)*50);
+        snprintf(vs,sizeof vs,"%s",lane[0].playing?"PLAYING":"STOPPED");
+        float sx=20;
+        sx=statgrp(sx,H-26,"INST",v0,"BPM",ACC[0]);
+        sx=statgrp(sx,H-26,"ACAP",v1,"BPM",ACC[1]);
+        sx=statgrp(sx,H-26,"MIX",vm,"",C_ORANGE);
+        sx=statgrp(sx,H-26,"STATE",vs,"",lane[0].playing?C_GREEN:C_DIM); }
+      if(recording){ /* 1 Hz blink */
+        int blink=((int)(now*2.0))&1;
+        rrect(W-96,H-32,76,24,12,C_RED,blink?1.0f:0.45f,0);
+        text_c(F_CAP,W-58,H-27,"REC",C_BG,1,0,0); }
     }
     present();
   }
