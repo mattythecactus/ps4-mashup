@@ -3,9 +3,9 @@ VERSION     := 0.20
 TITLE_ID    := BMSH00001
 CONTENT_ID  := IV0000-BMSH00001_00-BANGERSNMASHED00
 
-LIBS        := -lc -lkernel -lc++ -lSceUserService -lSceVideoOut -lSceAudioOut -lScePad -lSceSysmodule -lSDL2
+LIBS        := -lc -lkernel -lc++ -lSceUserService -lSceVideoOut -lSceAudioOut -lScePad -lSceSysmodule -lSceSystemService -lSDL2
 EXTRAFLAGS  := -O2 -Wno-unused-value
-ASSETS 		:= $(wildcard assets/*.*) $(wildcard assets/audio/*) $(wildcard assets/splash/*)
+ASSETS 		:= $(wildcard assets/*.*) $(wildcard assets/splash/*)
 LIBMODULES  := $(wildcard sce_module/*)
 
 TOOLCHAIN   := $(OO_PS4_TOOLCHAIN)

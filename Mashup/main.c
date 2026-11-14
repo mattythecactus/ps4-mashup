@@ -3,10 +3,12 @@
 #include <SDL2/SDL.h>
 #include <orbis/Pad.h>
 #include <orbis/UserService.h>
+#include <orbis/SystemService.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <math.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -42,7 +44,18 @@ int stb_vorbis_decode_filename(const char *filename, int *channels, int *sample_
 #define C_PSBLUE 0x003791
 static const uint32_t ACC[2]={0xFF8C00,0x4A9EFF};
 
+/* ---------- crash log: /data/BANGERSnMASHED/bangers.log ---------- */
+static FILE*g_log=NULL; static int log_tried=0;
+static void log_open(void){ if(log_tried)return; log_tried=1; mkdir("/data/BANGERSnMASHED",0777);
+  g_log=fopen("/data/BANGERSnMASHED/bangers.log","a");
+  if(g_log){ fputs("==== BANGERSnMASHED start ====\n",g_log); fflush(g_log);} }
+static void log_line(const char*fmt,...){ if(!log_tried)log_open(); if(!g_log)return;
+  va_list ap; va_start(ap,fmt); vfprintf(g_log,fmt,ap); va_end(ap); fputc('\n',g_log); fflush(g_log); }
+static void log_close(void){ if(g_log){ fputs("==== exit ====\n",g_log); fflush(g_log); fclose(g_log);} g_log=NULL; }
+static void die(const char*why){ log_line("FATAL: %s",why); log_close(); sceSystemServiceLoadExec("exit",NULL); exit(1); }
+
 static uint32_t *fb,*bgb,*T;
+static SDL_Window*g_win=NULL; static SDL_Surface*g_surf=NULL;
 static inline float clampf(float v,float a,float b){return v<a?a:v>b?b:v;}
 static inline void px(int x,int y,uint32_t c,float a){
   if((unsigned)x>=W||(unsigned)y>=H||a<=0.004f) return; uint32_t*p=&T[y*W+x];
@@ -72,13 +85,20 @@ static void line(float x0,float y0,float x1,float y1,float t,uint32_t c,float a)
     float px_=i+0.5f-x0,py_=j+0.5f-y0; float h=clampf((px_*vx+py_*vy)/ll,0,1); float dx=px_-vx*h,dy=py_-vy*h;
     float cv=clampf(0.5f-(sqrtf(dx*dx+dy*dy)-t*0.5f),0,1); if(cv>0)px(i,j,c,cv*a);} }
 
+/* blit T to the window surface, honouring pitch */
+static void present(void){ if(!g_win||!g_surf||!fb||!T)return;
+  if(g_surf->pitch==W*4) memcpy(fb,T,(size_t)W*H*4);
+  else for(int y=0;y<H;y++) memcpy((uint8_t*)g_surf->pixels+(size_t)y*g_surf->pitch,T+(size_t)y*W,(size_t)W*4);
+  SDL_UpdateWindowSurface(g_win); }
+
 /* ---------- fonts ---------- */
 typedef struct { unsigned char*bmp; int w,h,xo,yo; float adv; } Glyph;
 typedef struct { Glyph g[96]; float tabw; } Font;
 enum { F_CAP,F_LBL,F_BODY,F_TITLE,F_MID,F_BIG,F_HERO,NF };
 static Font fonts[NF];
 static unsigned char* readfile(const char*p,long*n){ FILE*f=fopen(p,"rb"); if(!f)return 0; fseek(f,0,SEEK_END); long s=ftell(f); fseek(f,0,SEEK_SET);
-  unsigned char*b=malloc(s+1); if(fread(b,1,s,f)!=(size_t)s){} b[s]=0; fclose(f); if(n)*n=s; return b; }
+  if(s<0||s>64L*1024*1024){ fclose(f); return 0; }
+  unsigned char*b=malloc(s+1); if(!b){ fclose(f); return 0; } if(fread(b,1,s,f)!=(size_t)s){} b[s]=0; fclose(f); if(n)*n=s; return b; }
 static void font_bake(Font*F,stbtt_fontinfo*fi,float px_){
   float sc=stbtt_ScaleForPixelHeight(fi,px_*1.30f); F->tabw=0;
   for(int c=32;c<127;c++){ Glyph*g=&F->g[c-32]; int adv,lsb; stbtt_GetCodepointHMetrics(fi,c,&adv,&lsb); g->adv=adv*sc;
@@ -108,32 +128,59 @@ static SDL_AudioDeviceID adev;
 static float master_vol=0.85f; static float xf=0.0f; static int preview_mode=0;
 static int rename_mode=0, rename_col=0, rename_idx=0, rename_pos=0; static char rename_buf[64];
 static int browser_sel_drum=0;
-static int recording=0, highlighted=0;
+static volatile int recording=0, rec_overflow=0; static int highlighted=0;
 static int16_t*recbuf=NULL; static long recn=0, reccap=0;
 static float bass_env=0, vocal_env=0;
 
+/* audio-thread <-> main-thread guard: lane PCM/n/pos and the record buffer */
+static SDL_mutex*amtx=NULL;
+static void aud_lock(void){ if(amtx)SDL_LockMutex(amtx); }
+static void aud_unlock(void){ if(amtx)SDL_UnlockMutex(amtx); }
+/* bounded wait for the audio callback to leave its critical section (1ms per try) */
+static int aud_wait_idle(int ms){ if(!amtx)return 1; for(int t=0;t<ms;t++){ if(SDL_TryLockMutex(amtx)==0){ SDL_UnlockMutex(amtx); return 1; } SDL_Delay(1);} return 0; }
+#define REC_SECS 300
+
+#define MAXPCM (512L*1024L*1024L)
 static int16_t*decode(const char*path,long*n,int*sr){
   FILE*f=fopen(path,"rb");
   if(f){ char h[12]; if(fread(h,1,12,f)==12 && !memcmp(h,"RIFF",4) && !memcmp(h+8,"WAVE",4)){
       int16_t*pcm=0; long frames=0; int rate=0,chans=0; int ok=1;
       while(1){ char ch[8]; if(fread(ch,1,8,f)!=8)break; uint32_t sz; memcpy(&sz,ch+4,4);
-        if(!memcmp(ch,"fmt ",4)){ uint16_t fmt,cb; fread(&fmt,2,1,f); fread(&cb,2,1,f); fread(&rate,4,1,f); fseek(f,4,SEEK_CUR); fread(&cb,2,1,f); fread(&fmt,2,1,f);
-          if(fmt!=1)ok=0; chans=cb; }
-        else if(!memcmp(ch,"data",4)){ long nf=sz/(chans*2); if(rate==0){ok=0;break;}
-          pcm=malloc(sz); if(fread(pcm,1,sz,f)!=sz){} frames=nf; }
+        if(!memcmp(ch,"fmt ",4)){
+          uint16_t audiofmt=0,nch=0,bits=0,blockalign=0; uint32_t byterate=0;
+          if(sz<16){ ok=0; break; }
+          if(fread(&audiofmt,2,1,f)!=1||fread(&nch,2,1,f)!=1||fread(&rate,4,1,f)!=1||
+             fread(&byterate,4,1,f)!=1||fread(&blockalign,2,1,f)!=1||fread(&bits,2,1,f)!=1){ ok=0; break; }
+          if(sz>16) fseek(f,(long)(sz-16),SEEK_CUR);
+          chans=nch;
+          if(audiofmt!=1||bits!=16||nch<1||nch>2||rate<=0||rate>384000) ok=0;
+        }
+        else if(!memcmp(ch,"data",4)){
+          if(chans<1||rate<=0||sz==0||sz>(uint32_t)MAXPCM){ ok=0; break; }
+          long nf=(long)(sz/(chans*2)); if(nf<1){ ok=0; break; }
+          pcm=malloc(sz); if(!pcm){ ok=0; break; }
+          if(fread(pcm,1,sz,f)!=sz){ free(pcm); pcm=0; ok=0; break; }
+          frames=nf;
+        }
         else fseek(f,sz,SEEK_CUR); if(sz&1)fseek(f,1,SEEK_CUR); }
       fclose(f);
       if(ok&&pcm&&frames>0){ *n=frames; *sr=rate;
-        if(chans==1){ int16_t*p=malloc(frames*2*2); for(long i=0;i<frames;i++){p[i*2]=pcm[i];p[i*2+1]=pcm[i];} free(pcm); pcm=p; }
+        if(chans==1){ int16_t*p=malloc((size_t)frames*2*2); if(!p){ free(pcm); return 0; }
+          for(long i=0;i<frames;i++){p[i*2]=pcm[i];p[i*2+1]=pcm[i];} free(pcm); pcm=p; }
         return pcm; }
       if(pcm)free(pcm);
     } else fclose(f); }
   { drmp3 mp3; if(drmp3_init_file(&mp3,path,NULL)){ uint64_t fc=drmp3_get_pcm_frame_count(&mp3);
-      int16_t*pcm=malloc(fc*2*2); drmp3_read_pcm_frames_s16(&mp3,fc,pcm); int r=mp3.sampleRate; drmp3_uninit(&mp3);
-      *n=fc; *sr=r; return pcm; } }
+      if(fc==0||fc>(uint64_t)(MAXPCM/4)){ drmp3_uninit(&mp3); log_line("decode: bad frame count %s",path); return 0; }
+      int16_t*pcm=malloc((size_t)fc*2*2);
+      if(!pcm){ drmp3_uninit(&mp3); log_line("decode: oom %s",path); return 0; }
+      drmp3_uint64 rd=drmp3_read_pcm_frames_s16(&mp3,fc,pcm); int r=mp3.sampleRate; drmp3_uninit(&mp3);
+      if(rd==0||r<=0){ free(pcm); log_line("decode: mp3 read failed %s",path); return 0; }
+      *n=(long)rd; *sr=r; return pcm; } }
   return 0; }
 
 static void build_waveform(Lane*ln){ if(!ln->pcm||ln->n<2)return; int cols=900; ln->nw=cols; ln->wmin=malloc(cols*sizeof(float)); ln->wmax=malloc(cols*sizeof(float));
+  if(!ln->wmin||!ln->wmax){ free(ln->wmin); free(ln->wmax); ln->wmin=ln->wmax=NULL; ln->nw=0; log_line("build_waveform: oom"); return; }
   for(int c=0;c<cols;c++){ long s=(long)c*ln->n/cols; long e=(long)(c+1)*ln->n/cols; if(e>s+1)e=s+1; if(e>ln->n)e=ln->n;
     float mn=0,mx=0; for(long i=s;i<e && i<ln->n-1;i++){ float v=(ln->pcm[i*2]+ln->pcm[i*2+1])*0.5f/32768.0f; if(v<mn)mn=v; if(v>mx)mx=v; }
     ln->wmin[c]=mn; ln->wmax[c]=mx; } }
@@ -142,7 +189,7 @@ static float detect_bpm(int16_t*pcm, long n, int rate){
   if(!pcm||n<rate) return 120.0f;
   int bs=rate/100; if(bs<1)bs=1; int nb=(int)(n/bs); if(nb<100) return 120.0f;
   if(nb>9000) nb=9000;
-  float*env=calloc(nb,sizeof(float)); float lp=0,lp2=0,al=1-expf(-2*PI*220.0f/rate),ah=1-expf(-2*PI*2200.0f/rate);
+  float*env=calloc(nb,sizeof(float)); if(!env) return 120.0f; float lp=0,lp2=0,al=1-expf(-2*PI*220.0f/rate),ah=1-expf(-2*PI*2200.0f/rate);
   float prev=0;
   for(int b=0;b<nb;b++){ float el=0,em=0; for(int i=0;i<bs;i++){ long s=(long)b*bs+i; if(s>=n-1)break; float x=(pcm[s*2]+pcm[s*2+1])*(0.5f/32768.0f);
       lp+=al*(x-lp); lp2+=ah*(x-lp2); float mi=lp2-lp; el+=lp*lp; em+=mi*mi; }
@@ -151,7 +198,8 @@ static float detect_bpm(int16_t*pcm, long n, int rate){
   if(bb<88) bb*=2; else if(bb>178) bb/=2;
   free(env); return roundf(bb*10)/10.0f; }
 static void write_wav(const char*path, int16_t*pcm, long frames, int rate){
-  FILE*f=fopen(path,"wb"); if(!f)return;
+  if(!pcm||frames<=0){ log_line("write_wav: nothing to write (%ld frames)",frames); return; }
+  FILE*f=fopen(path,"wb"); if(!f){ log_line("write_wav: fopen failed %s",path); return; }
   /* RIFF header */
   uint32_t data_sz=frames*2*2; uint32_t riff_sz=36+data_sz;
   fwrite("RIFF",1,4,f); fwrite(&riff_sz,4,1,f); fwrite("WAVE",1,4,f);
@@ -168,6 +216,16 @@ static char inst_paths[MAXT][512], acap_paths[MAXT][512], drum_paths[MAXT][512];
 static float inst_bpm[MAXT], acap_bpm[MAXT], drum_bpm[MAXT];
 static int ninst=0, nacap=0, ndrum=0;
 static int browser_open=0, browser_sel_inst=0, browser_sel_acap=0, browser_col=0; /* 0=inst,1=acap */
+static int scan_files=0;
+static void scan_progress(void){
+  if(!g_win||!T||!bgb)return;
+  memcpy(T,bgb,(size_t)W*H*4);
+  text_c(F_HERO,W/2,H/2-130,"BANGERSnMASHED",C_ORANGE,1,0,2);
+  char s[128]; snprintf(s,sizeof s,"Scanning... %d tracks",ninst+nacap+ndrum);
+  text_c(F_MID,W/2,H/2,s,C_TEXT,1,0,0);
+  snprintf(s,sizeof s,"%d files checked",scan_files);
+  text_c(F_CAP,W/2,H/2+70,s,C_DIM,1,0,0);
+  present(); }
 static void scan_dir(const char*dir,int depth){
   if(depth>4)return; DIR*dd=opendir(dir); if(!dd)return; struct dirent*e;
   while((e=readdir(dd))){ char p[512]; snprintf(p,sizeof p,"%s/%s",dir,e->d_name);
@@ -182,27 +240,36 @@ static void scan_dir(const char*dir,int depth){
       long n; int sr; int16_t*pcm=decode(p,&n,&sr);
       float bpm = pcm ? detect_bpm(pcm,n,sr) : 120.0f;
       if(pcm) free(pcm);
+      scan_files++; scan_progress();
       if(is_acap && nacap<MAXT){ snprintf(acap_paths[nacap],512,"%s",p); acap_bpm[nacap]=bpm; nacap++; }
       else if(is_drum && ndrum<MAXT){ snprintf(drum_paths[ndrum],512,"%s",p); drum_bpm[ndrum]=bpm; ndrum++; }
       else if(is_inst && ninst<MAXT){ snprintf(inst_paths[ninst],512,"%s",p); inst_bpm[ninst]=bpm; ninst++; }
       else if(ninst<MAXT){ snprintf(inst_paths[ninst],512,"%s",p); inst_bpm[ninst]=bpm; ninst++; } /* default to inst */ } } }
   closedir(dd); }
 static void load_track(int lane_idx, const char*path){
-  long n; int sr; int16_t*p=decode(path,&n,&sr); if(!p)return;
-  if(lane[lane_idx].pcm) free(lane[lane_idx].pcm);
-  lane[lane_idx].pcm=p; lane[lane_idx].n=n; lane[lane_idx].rate=sr;
-  lane[lane_idx].vol=0.9f; lane[lane_idx].bpm_mul=1.0f; lane[lane_idx].playing=0; lane[lane_idx].keylock=1;
-  lane[lane_idx].bpm=detect_bpm(p,n,sr);
+  long n=0; int sr=0; int16_t*p=decode(path,&n,&sr);
+  if(!p||n<=0){ log_line("load lane%d FAILED: %s",lane_idx,path); return; }
+  Lane*ln=&lane[lane_idx]; int16_t*old; float*ow1,*ow2;
+  /* decode is done; swap under the audio lock so the callback never sees a freed buffer */
+  aud_lock();
+  old=ln->pcm; ow1=ln->wmin; ow2=ln->wmax;
+  ln->pcm=p; ln->n=n; ln->rate=sr; ln->pos=0; ln->cue=0; ln->hascue=0; ln->vu=0; ln->playing=0;
+  ln->wmin=ln->wmax=NULL; ln->nw=0;
+  free(old); free(ow1); free(ow2);
+  aud_unlock();
+  ln->vol=0.9f; ln->bpm_mul=1.0f; ln->keylock=1;
+  ln->bpm=detect_bpm(p,n,sr);
   const char*b=strrchr(path,'/'); b=b?b+1:path; char nm[128]; snprintf(nm,sizeof nm,"%s",b); char*d=strrchr(nm,'.'); if(d)*d=0;
-  snprintf(lane[lane_idx].title,sizeof lane[lane_idx].title,"%s",nm);
-  build_waveform(&lane[lane_idx]); }
+  snprintf(ln->title,sizeof ln->title,"%s",nm);
+  build_waveform(ln);
+  log_line("load lane%d: %s (%ld frames, %d Hz, %.1f BPM)",lane_idx,path,n,sr,ln->bpm); }
 
 /* ---------- splash ---------- */
 static int16_t*splash_pcm=NULL; static long splash_n=0; static int splash_rate=OUTSR; static int splash_channels=2;
 static void load_splash_audio(void){
-  long n; int sr; int16_t*p=decode(ASSETS"splash/sting.mp3",&n,&sr);
-  if(p){ splash_pcm=p; splash_n=n; splash_rate=sr; }
-  else { splash_pcm=calloc(OUTSR*4,2); splash_n=OUTSR*4; splash_rate=OUTSR; } }
+  long n=0; int sr=0; int16_t*p=decode(ASSETS"splash/sting.mp3",&n,&sr);
+  if(p&&n>0){ splash_pcm=p; splash_n=n; splash_rate=sr; log_line("splash audio: %ld frames @ %d Hz",n,sr); }
+  else { splash_pcm=calloc((size_t)OUTSR*4,2); if(splash_pcm){ splash_n=OUTSR*4; splash_rate=OUTSR; } else { splash_n=0; splash_rate=OUTSR; log_line("splash audio: oom, splash silent"); } } }
 static double splash_t=0; static int in_splash=1;
 static int playing_splash=1; static double splash_pos=0;
 static void draw_splash(double t){
@@ -293,8 +360,9 @@ static void draw_browser(void){
 
 /* ---------- audio ---------- */
 static void audio_cb(void*u,Uint8*st,int len){ (void)u; int16_t*o=(int16_t*)st; int n=len/4;
+  aud_lock();
   /* splash audio */
-  if(playing_splash){ for(int i=0;i<n;i++){ if(splash_pos<splash_n){ int16_t L=splash_pcm[(int)splash_pos*2],R=splash_pcm[(int)splash_pos*2+1]; o[i*2]=L; o[i*2+1]=R; splash_pos+=1.0; } else { o[i*2]=0;o[i*2+1]=0; } } return; }
+  if(playing_splash){ for(int i=0;i<n;i++){ if(splash_pcm&&splash_pos<splash_n){ int16_t L=splash_pcm[(int)splash_pos*2],R=splash_pcm[(int)splash_pos*2+1]; o[i*2]=L; o[i*2+1]=R; splash_pos+=1.0; } else { o[i*2]=0;o[i*2+1]=0; } } aud_unlock(); return; }
   /* bass/vocal envelope tracking */
   static float bass_env=0,vocal_env=0;
   float sc_env=0;
@@ -319,31 +387,46 @@ static void audio_cb(void*u,Uint8*st,int len){ (void)u; int16_t*o=(int16_t*)st; 
       ln->vu=fmaxf(ln->vu*0.985f, fmaxf(fabsf(L),fabsf(R))); }
     float m=master_vol; L*=m; R*=m; L=clampf(L,-1,1); R=clampf(R,-1,1);
     o[i*2]=(int16_t)(L*32000); o[i*2+1]=(int16_t)(R*32000);
-    if(recording){ if(recn+1>reccap){ reccap=reccap?reccap*2:OUTSR*10; recbuf=realloc(recbuf,reccap*4); } recbuf[recn*2]=(int16_t)(L*32000); recbuf[recn*2+1]=(int16_t)(R*32000); recn++; } } }
+    if(recording&&recbuf){ if(recn<reccap){ recbuf[recn*2]=(int16_t)(L*32000); recbuf[recn*2+1]=(int16_t)(R*32000); recn++; } else rec_overflow=1; } }
+  aud_unlock(); }
 
 /* ---------- main ---------- */
 int main(int argc,char**argv){
   (void)argc;(void)argv;
-  if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_AUDIO|SDL_INIT_JOYSTICK)<0) return 1;
+  log_line("main: enter");
+  if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_AUDIO|SDL_INIT_JOYSTICK)<0){ log_line("SDL_Init failed: %s",SDL_GetError()); return 1; }
+  log_line("main: SDL_Init ok");
+  amtx=SDL_CreateMutex(); if(!amtx) log_line("WARN: SDL_CreateMutex failed, audio thread safety disabled");
   SDL_Joystick*pad=NULL; if(SDL_NumJoysticks()>0) pad=SDL_JoystickOpen(0);
   SDL_Window*win=SDL_CreateWindow("BANGERSnMASHED",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,W,H,0);
+  if(!win){ log_line("SDL_CreateWindow failed: %s",SDL_GetError()); die("no window"); }
+  log_line("main: window created %dx%d",W,H);
   SDL_Surface*surf=SDL_GetWindowSurface(win);
-  fb=(uint32_t*)surf->pixels; T=malloc(W*H*4); bgb=malloc(W*H*4);
+  if(!surf){ log_line("SDL_GetWindowSurface failed: %s",SDL_GetError()); die("no window surface"); }
+  if(surf->w<W||surf->h<H||surf->pitch<W*4){ log_line("window surface %dx%d pitch %d too small for %dx%d",surf->w,surf->h,surf->pitch,W,H); die("window surface too small"); }
+  g_win=win; g_surf=surf; fb=(uint32_t*)surf->pixels;
+  T=malloc((size_t)W*H*4); bgb=malloc((size_t)W*H*4);
+  if(!fb||!T||!bgb){ log_line("surface buffers oom (fb=%p T=%p bgb=%p)",(void*)fb,(void*)T,(void*)bgb); die("out of memory"); }
   for(int i=0;i<W*H;i++)bgb[i]=C_BG;
   fonts_init();
   load_splash_audio();
   SDL_AudioSpec w={0},g; w.freq=OUTSR; w.format=AUDIO_S16SYS; w.channels=2; w.samples=512; w.callback=audio_cb;
-  adev=SDL_OpenAudioDevice(NULL,0,&w,&g,0); SDL_PauseAudioDevice(adev,0);
+  adev=SDL_OpenAudioDevice(NULL,0,&w,&g,0);
+  if(!adev) log_line("SDL_OpenAudioDevice failed: %s (continuing without audio)",SDL_GetError());
+  else { log_line("main: audio device %u open",(unsigned)adev); SDL_PauseAudioDevice(adev,0); }
 
   /* scan paths */
+  log_line("scan: start");
   scan_dir("/mnt/usb0/BANGERSnMASHED/Instrumentals",0);
   scan_dir("/mnt/usb0/BANGERSnMASHED/Acapellas",0);
   scan_dir("/mnt/usb0/BANGERSnMASHED/Drums",0);
   scan_dir("/data/BANGERSnMASHED/Instrumentals",0);
   scan_dir("/data/BANGERSnMASHED/Acapellas",0);
   scan_dir("/data/BANGERSnMASHED/Drums",0);
+  log_line("scan: done, %d inst / %d acap / %d drum (%d files)",ninst,nacap,ndrum,scan_files);
   /* fallback demo */
-  if(!lane[0].pcm){ for(int d=0;d<2;d++){lane[d].pcm=calloc(OUTSR*4,2); lane[d].n=OUTSR*4; lane[d].rate=OUTSR; lane[d].vol=0.9f; lane[d].bpm_mul=1.0f; lane[d].keylock=1; snprintf(lane[d].title,sizeof lane[d].title,d==0?"Instrumental":"Acapella"); lane[d].bpm=120; build_waveform(&lane[d]);} }
+  if(!lane[0].pcm){ for(int d=0;d<2;d++){ lane[d].pcm=calloc((size_t)OUTSR*4,2); if(!lane[d].pcm){ log_line("fallback lane%d oom",d); continue; }
+    lane[d].n=OUTSR*4; lane[d].rate=OUTSR; lane[d].vol=0.9f; lane[d].bpm_mul=1.0f; lane[d].keylock=1; snprintf(lane[d].title,sizeof lane[d].title,d==0?"Instrumental":"Acapella"); lane[d].bpm=120; build_waveform(&lane[d]);} }
 
   int tph=-1,uid=0; sceUserServiceGetInitialUser(&uid); tph=scePadGetHandle(uid,0,0); if(tph<0) tph=scePadOpen(uid,0,0,NULL);
   int running=1; SDL_Event e; uint32_t t0=SDL_GetTicks();
@@ -351,11 +434,22 @@ int main(int argc,char**argv){
   while(running){
     while(SDL_PollEvent(&e)){ if(e.type==SDL_QUIT)running=0;
       if(e.type==SDL_JOYBUTTONDOWN && e.jbutton.button==8){ /* Share = record toggle */
-        if(!recording){ recording=1; recn=0; reccap=0; if(recbuf){free(recbuf);recbuf=NULL;} }
-        else { recording=0; /* write WAV */
-          char path[256]; snprintf(path,sizeof path,"/mnt/usb0/BANGERSnMASHED/BangersMashedUp/mash_%d.wav",(int)SDL_GetTicks());
-          write_wav(path,recbuf,recn,OUTSR);
-          if(recbuf){free(recbuf);recbuf=NULL;} recn=0; reccap=0; } } } }
+        if(!recording){
+          if(!recbuf){ reccap=(long)OUTSR*REC_SECS; recbuf=malloc((size_t)reccap*4);
+            if(!recbuf){ reccap=(long)OUTSR*60; recbuf=malloc((size_t)reccap*4); }
+            if(!recbuf) reccap=0; }
+          if(recbuf){ recn=0; rec_overflow=0; recording=1; log_line("record: start, cap %ld frames",reccap); }
+          else log_line("record: start FAILED, no memory");
+        } else {
+          recording=0; log_line("record: stop, %ld frames",recn);
+          if(aud_wait_idle(500)){
+            char path[256]; snprintf(path,sizeof path,"/mnt/usb0/BANGERSnMASHED/BangersMashedUp/mash_%d.wav",(int)SDL_GetTicks());
+            write_wav(path,recbuf,recn,OUTSR);
+            free(recbuf); recbuf=NULL; recn=0; reccap=0;
+          } else { log_line("record: audio thread busy, buffer leaked (not freed)"); recbuf=NULL; recn=0; reccap=0; }
+        }
+      } }
+    if(rec_overflow){ rec_overflow=0; log_line("record: buffer full at %ld frames, stopped appending",recn); }
     OrbisPadData pd; memset(&pd,0,sizeof pd); if(tph>=0) scePadReadState(tph,&pd);
     static int pu=0,pd_=0,pl=0,pr=0,pxb=0,pk0=0,pk1=0,ps1=0,ps2=0,pt=0,pr2=0,pl2=0,ptp=0,po2=0,pr3=0,pl3=0;
     double now=(SDL_GetTicks()-t0)/1000.0;
@@ -469,10 +563,10 @@ int main(int argc,char**argv){
           if(y1>wy+455)y1=wy+455; if(y2>wy+455)y2=wy+455; if(y1<wy+5)y1=wy+5; if(y2<wy+5)y2=wy+5;
           if(y2<y1){int t2=y1;y1=y2;y2=t2;}
           for(int y=y1;y<=y2;y++) if(y>=0&&y<H) px(580+c,y,ACC[d],0.55f); } }
-        float posf=(float)(lane[d].pos/lane[d].n); if(posf<0)posf=0; if(posf>1)posf=1;
+        float posf=lane[d].n>0?(float)(lane[d].pos/lane[d].n):0; if(posf<0)posf=0; if(posf>1)posf=1;
         line(580+posf*900,wy,580+posf*900,wy+460,2,C_TEXT,1);
         /* cue marker */
-        if(lane[d].hascue){ float cp=(float)(lane[d].cue/lane[d].n); if(cp<0)cp=0; if(cp>1)cp=1; line(580+cp*900,wy+440,580+cp*900+12,wy+460,2,C_YELLOW,1); }
+        if(lane[d].hascue&&lane[d].n>0){ float cp=(float)(lane[d].cue/lane[d].n); if(cp<0)cp=0; if(cp>1)cp=1; line(580+cp*900,wy+440,580+cp*900+12,wy+460,2,C_YELLOW,1); }
         /* VU meter */
         float v=lane[d].vu; if(v>1)v=1; rrect(580,wy+462,900,6,2,C_PANEL2,1,0); rrect(580,wy+462,900*v,6,2,ACC[d],1,0);
       }
@@ -487,8 +581,12 @@ int main(int argc,char**argv){
       char st[200]; snprintf(st,sizeof st,"INST %.0f BPM (%s)  |  ACAP %.0f BPM (%s)  |  MIX %.0f%%  |  %s",lane[0].bpm*lane[0].bpm_mul,lane[0].keylock?"KL":"VINYL",lane[1].bpm*lane[1].bpm_mul,lane[1].keylock?"KL":"VINYL",(xf+1)*50,lane[0].playing?"PLAYING":"STOPPED");
       text(F_LBL,20,H-26,st,C_DIM,1,0,0);
       if(recording){ text(F_LBL,W-120,H-26,"REC",C_RED,1,0,0); rrect(W-130,H-30,10,10,5,C_RED,1,0); }
-
-    memcpy(fb,T,W*H*4); SDL_UpdateWindowSurface(win);
+    }
+    present();
   }
-  SDL_PauseAudioDevice(adev,1); SDL_CloseAudioDevice(adev); SDL_DestroyWindow(win); SDL_Quit();
+  log_line("main: exit");
+  if(adev){ SDL_PauseAudioDevice(adev,1); SDL_CloseAudioDevice(adev); adev=0; }
+  if(recbuf){ recording=0; if(aud_wait_idle(500)) free(recbuf); recbuf=NULL; recn=0; reccap=0; }
+  if(amtx){ SDL_DestroyMutex(amtx); amtx=NULL; }
+  log_close(); SDL_DestroyWindow(win); SDL_Quit();
   return 0; }

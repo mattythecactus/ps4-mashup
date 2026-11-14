@@ -3,7 +3,7 @@
 	<volume>
 		<volume_type>pkg_ps4_app</volume_type>
 		<volume_id>PS4VOLUME</volume_id>
-		<volume_ts>2026-11-14 06:15:16</volume_ts>
+		<volume_ts>2026-11-14 14:08:47</volume_ts>
 		<package content_id="IV0000-BMSH00001_00-BANGERSNMASHED00" passcode="00000000000000000000000000000000"
 			storage_type="digital50" app_type="full" />
 		<chunk_info chunk_count="1" scenario_count="1">
@@ -26,21 +26,9 @@
 		<file targ_path="assets/Inter-Medium.ttf" orig_path="assets/Inter-Medium.ttf" />
 		<file targ_path="assets/Inter-OFL.txt" orig_path="assets/Inter-OFL.txt" />
 		<file targ_path="assets/Inter-SemiBold.ttf" orig_path="assets/Inter-SemiBold.ttf" />
-		<file targ_path="assets/audio/afterhours_acid.ogg" orig_path="assets/audio/afterhours_acid.ogg" />
-		<file targ_path="assets/audio/basement_pulse.ogg" orig_path="assets/audio/basement_pulse.ogg" />
-		<file targ_path="assets/audio/chrome_breaks.ogg" orig_path="assets/audio/chrome_breaks.ogg" />
-		<file targ_path="assets/audio/dusty_crates.ogg" orig_path="assets/audio/dusty_crates.ogg" />
-		<file targ_path="assets/audio/iron_lung_techno.ogg" orig_path="assets/audio/iron_lung_techno.ogg" />
-		<file targ_path="assets/audio/liquid_fireflies.ogg" orig_path="assets/audio/liquid_fireflies.ogg" />
-		<file targ_path="assets/audio/low_end_lab.ogg" orig_path="assets/audio/low_end_lab.ogg" />
-		<file targ_path="assets/audio/midnight_circuit.ogg" orig_path="assets/audio/midnight_circuit.ogg" />
-		<file targ_path="assets/audio/neon_avenue.ogg" orig_path="assets/audio/neon_avenue.ogg" />
-		<file targ_path="assets/audio/sunset_garage.ogg" orig_path="assets/audio/sunset_garage.ogg" />
-		<file targ_path="assets/audio/tracks.txt" orig_path="assets/audio/tracks.txt" />
 		<file targ_path="assets/splash/sting.mp3" orig_path="assets/splash/sting.mp3" />	</files>
 	<rootdir>
 		<dir targ_name="assets">
-			<dir targ_name="audio" />
 			<dir targ_name="splash" />
 		</dir>
 		<dir targ_name="sce_module" />
