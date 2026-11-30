@@ -1,0 +1,39 @@
+# Homebrew / OpenOrbis build outputs
+*.pkg
+*.elf
+*.oelf
+*.o
+*.lo
+*.la
+*.so
+*.a
+*.d
+eboot.bin
+pkg.gp4
+**/sce_sys/param.sfo
+**/sce_module/*.prx
+**/sce_sys/about/*.sprx
+**/x64/
+build/
+build-linux/bangersnmashed
+
+# SDL2 build products (sources stay, build output goes)
+deps/SDL2-2.30.10/build/
+deps/sdl2-install/
+deps/SDL2.tar.gz
+
+# Local run data and logs
+local_data/
+*.log
+
+# Secrets and junk
+*.pem
+*.p12
+*.key
+.env
+.env.*
+*.secrets
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
