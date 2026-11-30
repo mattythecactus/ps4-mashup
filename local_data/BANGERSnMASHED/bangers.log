@@ -1,0 +1,59 @@
+==== BANGERSnMASHED start ====
+main: enter v0.25
+main: SDL_Init ok
+main: window created 1920x1080
+splash audio: 1296000 frames @ 48000 Hz
+main: audio device 2 open
+scan: start
+scan dir: local_data/BANGERSnMASHED/Instrumentals
+scan dir: local_data/BANGERSnMASHED/Acapellas
+scan dir: local_data/BANGERSnMASHED/Drums
+scan: done, 0 inst / 0 acap / 0 drum (0 files)
+main: entering main loop
+main: fallback lanes (empty library)
+main: fallback done pcm0=0x63d0500babd0
+main: pad init begin
+main: pad uid=1 tph=1
+main: first frame presented (splash=1)
+main: frame 60 (splash=1)
+main: exit
+==== exit ====
+==== BANGERSnMASHED start ====
+main: enter v0.25
+main: SDL_Init ok
+main: window created 1920x1080
+splash audio: 1296000 frames @ 48000 Hz
+main: audio device 2 open
+scan: start
+scan dir: local_data/BANGERSnMASHED/Instrumentals
+scan dir: local_data/BANGERSnMASHED/Acapellas
+scan dir: local_data/BANGERSnMASHED/Drums
+scan: done, 0 inst / 0 acap / 0 drum (0 files)
+main: entering main loop
+main: fallback lanes (empty library)
+main: fallback done pcm0=0x55af5b0026d0
+main: pad init begin
+main: pad uid=1 tph=1
+main: first frame presented (splash=1)
+main: frame 60 (splash=1)
+main: splash timeout
+==== BANGERSnMASHED start ====
+main: enter v0.25
+main: SDL_Init ok
+main: window created 1920x1080
+splash audio: 1296000 frames @ 48000 Hz
+main: audio device 2 open
+scan: start
+scan dir: local_data/BANGERSnMASHED/Instrumentals
+scan dir: local_data/BANGERSnMASHED/Acapellas
+scan dir: local_data/BANGERSnMASHED/Drums
+scan: done, 0 inst / 0 acap / 0 drum (0 files)
+main: entering main loop
+main: fallback lanes (empty library)
+main: fallback done pcm0=0x62898eaeb530
+main: pad init begin
+main: pad uid=1 tph=1
+main: first frame presented (splash=1)
+main: frame 60 (splash=1)
+main: exit
+==== exit ====

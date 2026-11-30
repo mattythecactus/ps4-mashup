@@ -1,9 +1,13 @@
 #define _GNU_SOURCE
 /* BANGERSnMASHED - FL-styled mashup tool for PS4 (OpenOrbis + SDL2) */
 #include <SDL2/SDL.h>
+#ifdef BNM_LINUX
+#include "linux_stubs.h"
+#else
 #include <orbis/Pad.h>
 #include <orbis/UserService.h>
 #include <orbis/SystemService.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,7 +29,15 @@ int stb_vorbis_decode_filename(const char *filename, int *channels, int *sample_
 #define H 1080
 #define OUTSR 48000
 #define PI 3.14159265f
+#ifdef BNM_LINUX
+#define ASSETS "assets/"
+#define BNM_DATA_ROOT "local_data/BANGERSnMASHED"
+#define BNM_DATA_ROOT_S BNM_DATA_ROOT "/"
+#else
 #define ASSETS "/app0/assets/"
+#define BNM_DATA_ROOT "/data/BANGERSnMASHED"
+#define BNM_DATA_ROOT_S BNM_DATA_ROOT "/"
+#endif
 
 /* ---------- FL palette ---------- */
 #define C_BG     0x0D0D0D
@@ -46,8 +58,15 @@ static const uint32_t ACC[2]={0xFF8C00,0x4A9EFF};
 
 /* ---------- crash log: /data/BANGERSnMASHED/bangers.log ---------- */
 static FILE*g_log=NULL; static int log_tried=0;
-static void log_open(void){ if(log_tried)return; log_tried=1; mkdir("/data/BANGERSnMASHED",0777);
-  g_log=fopen("/data/BANGERSnMASHED/bangers.log","a");
+static void log_open(void){ if(log_tried)return; log_tried=1;
+#ifdef BNM_LINUX
+  mkdir(g_bnm_root,0777);
+  char logpath[128]; snprintf(logpath,sizeof logpath,"%s/bangers.log",g_bnm_root);
+#else
+  mkdir(BNM_DATA_ROOT,0777);
+  char logpath[128]; snprintf(logpath,sizeof logpath,"%s/bangers.log",BNM_DATA_ROOT);
+#endif
+  g_log=fopen(logpath,"a");
   if(g_log){ fputs("==== BANGERSnMASHED start ====\n",g_log); fflush(g_log);} }
 static void log_line(const char*fmt,...){ if(!log_tried)log_open(); if(!g_log)return;
   va_list ap; va_start(ap,fmt); vfprintf(g_log,fmt,ap); va_end(ap); fputc('\n',g_log); fflush(g_log); }
@@ -56,6 +75,9 @@ static void die(const char*why){ log_line("FATAL: %s",why); log_close(); sceSyst
 
 static uint32_t *fb,*bgb,*T;
 static SDL_Window*g_win=NULL; static SDL_Surface*g_surf=NULL;
+#ifdef BNM_LINUX
+static char g_bnm_root[260];   /* runtime data root: env BNM_DATA_ROOT > PS4DATA > local_data */
+#endif
 static inline float clampf(float v,float a,float b){return v<a?a:v>b?b:v;}
 static inline void px(int x,int y,uint32_t c,float a){
   if((unsigned)x>=W||(unsigned)y>=H||a<=0.004f) return; uint32_t*p=&T[y*W+x];
@@ -105,7 +127,8 @@ static void font_bake(Font*F,stbtt_fontinfo*fi,float px_){
     g->bmp=stbtt_GetCodepointBitmap(fi,0,sc,c,&g->w,&g->h,&g->xo,&g->yo); if(c>='0'&&c<='9'&&g->adv>F->tabw)F->tabw=g->adv; } }
 static void fonts_init(void){
   static stbtt_fontinfo m,s; unsigned char*mb=readfile(ASSETS"Inter-Medium.ttf",0),*sb=readfile(ASSETS"Inter-SemiBold.ttf",0);
-  if(!mb||!sb) return; stbtt_InitFont(&m,mb,0); stbtt_InitFont(&s,sb,0);
+  if(!mb||!sb){ log_line("fonts_init failed (missing TTF under %s)",ASSETS); die("missing fonts"); }
+  stbtt_InitFont(&m,mb,0); stbtt_InitFont(&s,sb,0);
   font_bake(&fonts[F_CAP],&s,11); font_bake(&fonts[F_LBL],&m,14); font_bake(&fonts[F_BODY],&m,17);
   font_bake(&fonts[F_TITLE],&s,23); font_bake(&fonts[F_MID],&s,30); font_bake(&fonts[F_BIG],&s,50); font_bake(&fonts[F_HERO],&s,72); }
 static float text_w(int f,const char*s,int tab,float sp){ float w=0; Font*F=&fonts[f];
@@ -232,16 +255,16 @@ static void scan_dir(const char*dir,int depth){
   while((e=readdir(dd))){ char p[512]; snprintf(p,sizeof p,"%s/%s",dir,e->d_name);
     struct stat st; if(stat(p,&st)!=0)continue;
     if(S_ISDIR(st.st_mode)){ if(e->d_name[0]!='.') scan_dir(p,depth+1); }
-    else { const char*ext=strrchr(e->d_name,'.'); if(ext&&(!strcasecmp(ext,".mp3")||!strcasecmp(ext,".wav")||!strcasecmp(ext,".ogg"))){
-      /* categorize by path */
+    else { const char*ext=strrchr(e->d_name,'.'); if(ext&&(!strcasecmp(ext,".mp3")||!strcasecmp(ext,".wav"))){
+      /* categorize by path — paths only; BPM detected on load (full decode at scan OOM/crashed decoders on USB) */
       int is_acap = (strcasestr(dir,"ccapella")||strcasestr(dir,"acapella")||strcasestr(p,"acapella"))?1:0;
       int is_drum = (strcasestr(dir,"drum")||strcasestr(p,"drum"))?1:0;
       int is_inst = (strcasestr(dir,"nstrumental")||strcasestr(dir,"beat"))?1:0;
-      /* decode to detect BPM */
-      long n; int sr; int16_t*pcm=decode(p,&n,&sr);
-      float bpm = pcm ? detect_bpm(pcm,n,sr) : 120.0f;
-      if(pcm) free(pcm);
-      scan_files++; scan_progress();
+      float bpm = 120.0f;
+      scan_files++;
+      if(scan_files<=32||!(scan_files&63)) log_line("scan file: %s",p);
+      SDL_PumpEvents();
+      scan_progress();
       if(is_acap && nacap<MAXT){ snprintf(acap_paths[nacap],512,"%s",p); acap_bpm[nacap]=bpm; nacap++; }
       else if(is_drum && ndrum<MAXT){ snprintf(drum_paths[ndrum],512,"%s",p); drum_bpm[ndrum]=bpm; ndrum++; }
       else if(is_inst && ninst<MAXT){ snprintf(inst_paths[ninst],512,"%s",p); inst_bpm[ninst]=bpm; ninst++; }
@@ -273,30 +296,14 @@ static void load_splash_audio(void){
   else { splash_pcm=calloc((size_t)OUTSR*4,2); if(splash_pcm){ splash_n=OUTSR*4; splash_rate=OUTSR; } else { splash_n=0; splash_rate=OUTSR; log_line("splash audio: oom, splash silent"); } } }
 static double splash_t=0; static int in_splash=1;
 static int playing_splash=1; static double splash_pos=0;
-static void draw_splash(double t){
-  for(int y=0;y<H;y++){ uint32_t c=(uint32_t)(0x060608 + (int)(y*0.03)); for(int x=0;x<W;x++) T[y*W+x]=c; }
-  if(t<4.0){
-    float p=t/4.0f; text_c(F_HERO,W/2,H/2-40,"PLAYSTATION 4",C_PSBLUE,clampf(p*2.5f,0,1),0,2);
-    text_c(F_LBL,W/2,H/2+20,"JAILBREAK",C_DIM,clampf((t-0.5f)*2,0,1),0,2);
-    float cx=W/2,cy=H/2+120; float ang=clampf((t-1.0f)*1.5f,0,1)*1.2f;
-    float r=40; for(float a=PI*0.3f; a<PI*1.7f-ang; a+=0.02f){ int x=(int)(cx+cosf(a)*r), y=(int)(cy-20+sinf(a)*r); if(x>=0&&x<W&&y>=0&&y<H) T[y*W+x]=C_ORANGE; }
-    rrect(cx-35,cy+10,70,50,6,C_ORANGE,clampf((t-0.3f)*3,0,1),0);
-    if(t>2.5f){ text_c(F_CAP,W/2,H-80,"UNLOCKED",C_GREEN,clampf((t-2.5f)*2,0,1),0,2); }
-  } else {
-    float p=(t-4.0)/23.0f; float pulse=0.5f+0.5f*sinf(t*3.0f);
-    for(int i=0;i<12;i++){ float a=i*PI/6+t*0.5f; int x=(int)(W/2+cosf(a)*340*pulse); int y=(int)(H/2+sinf(a)*230*pulse); circle(x,y,30+i*5,C_ORANGE,0.10f*(1-p*0.3f),0); }
-    text_c(F_HERO,W/2,H/2-90,"BANGERS",C_ORANGE,clampf(p*6,0,1),0,2);
-    text_c(F_HERO,W/2,H/2+0,"n MASHED",C_TEXT,clampf(p*6-0.15f,0,1),0,2);
-    const char*arts[]={"Deadmau5","Skrillex","David Guetta","Mashd N Kutcher"};
-    for(int i=0;i<4;i++){ float a=clampf(p*8-i*0.3f,0,1); text_c(F_TITLE,W/2,H/2+130+i*34,arts[i],C_DIM,a,0,1); }
-    if(p>0.5f){ char sl[64];
-      /* the library scan already ran (with its own progress screen) before this intro,
-         so report the real result rather than a fake in-progress count */
-      if(scan_done) snprintf(sl,sizeof sl,"%d tracks loaded",ninst+nacap+ndrum);
-      else snprintf(sl,sizeof sl,"Preparing library...");
-      text_c(F_CAP,W/2,H-50,sl,C_DIM,clampf((p-0.5f)*3,0,1),0,0); }
-    rrect(W/2-200,H-30,400,6,3,C_LINE,1,0); rrect(W/2-200,H-30,400*p,6,3,C_ORANGE,1,0);
-  }
+/* Lightweight splash only — the full intro (per-pixel fill + circle swarm) hard-crashed after scan on hardware. */
+static void draw_splash_lite(void){
+  text_c(F_HERO,W/2,H/2-80,"BANGERSnMASHED",C_ORANGE,1,0,2);
+  char sl[80];
+  snprintf(sl,sizeof sl,"%d tracks indexed (%d files scanned)",ninst+nacap+ndrum,scan_files);
+  text_c(F_CAP,W/2,H/2-10,sl,C_TEXT,1,0,0);
+  text_c(F_CAP,W/2,H/2+28,"Starting mixer...",C_DIM,1,0,0);
+  text_c(F_CAP,W/2,H-60,"Cross = skip intro",C_DIM,0.85f,0,0);
 }
 
 /* ---------- helpers ---------- */
@@ -380,7 +387,12 @@ static void draw_browser(void){
       float midy=140+(H-260)/2.0f;
       const char*empty=(col==0)?"No acapellas":(col==1)?"No instrumentals":"No drums";
       text_c(F_LBL,cx+cw/2.0f,midy-24,empty,C_DIM,1,0,0);
-      char sub[96]; snprintf(sub,sizeof sub,"Copy files to /data/BANGERSnMASHED/%s",(col==0)?"Acapellas":(col==1)?"Instrumentals":"Drums");
+      char sub[96];
+#ifdef BNM_LINUX
+      snprintf(sub,sizeof sub,"Copy files to %s/%s",g_bnm_root,(col==0)?"Acapellas":(col==1)?"Instrumentals":"Drums");
+#else
+      snprintf(sub,sizeof sub,"Copy files to %s/%s",BNM_DATA_ROOT,(col==0)?"Acapellas":(col==1)?"Instrumentals":"Drums");
+#endif
       text_c(F_CAP,cx+cw/2.0f,midy+8,sub,C_MUTE,1,0,0);
     }
     char info[64]; snprintf(info,sizeof info,"%d tracks",cnt[col]); text(F_CAP,cx+12,H-110,info,C_DIM,1,0,0);
@@ -412,8 +424,7 @@ static void audio_cb(void*u,Uint8*st,int len){ (void)u; int16_t*o=(int16_t*)st; 
   aud_lock();
   /* splash audio */
   if(playing_splash){ for(int i=0;i<n;i++){ if(splash_pcm&&splash_pos<splash_n){ int16_t L=splash_pcm[(int)splash_pos*2],R=splash_pcm[(int)splash_pos*2+1]; o[i*2]=L; o[i*2+1]=R; splash_pos+=1.0; } else { o[i*2]=0;o[i*2+1]=0; } } aud_unlock(); return; }
-  /* bass/vocal envelope tracking */
-  static float bass_env=0,vocal_env=0;
+  /* bass/vocal envelope tracking (globals — main thread reads these for light bar / rumble) */
   float sc_env=0;
   /* crossfader dominant % */
   float ga=(xf<=0)?1.0f:(1.0f-xf); float gb=(xf>=0)?1.0f:(1.0f+xf);
@@ -442,13 +453,24 @@ static void audio_cb(void*u,Uint8*st,int len){ (void)u; int16_t*o=(int16_t*)st; 
 /* ---------- main ---------- */
 int main(int argc,char**argv){
   (void)argc;(void)argv;
-  log_line("main: enter");
-  if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_AUDIO|SDL_INIT_JOYSTICK)<0){ log_line("SDL_Init failed: %s",SDL_GetError()); return 1; }
+#ifdef BNM_LINUX
+  snprintf(g_bnm_root,sizeof g_bnm_root,"%s",bnm_linux_data_root());
+  log_line("main: data root %s",g_bnm_root);
+#endif
+  log_line("main: enter v0.25");
+  unsigned sdl_flags=SDL_INIT_VIDEO|SDL_INIT_AUDIO;
+#ifdef BNM_LINUX
+  sdl_flags|=SDL_INIT_GAMECONTROLLER;
+#endif
+  if(SDL_Init(sdl_flags)<0){ log_line("SDL_Init failed: %s",SDL_GetError()); return 1; }
   log_line("main: SDL_Init ok");
   amtx=SDL_CreateMutex(); if(!amtx) log_line("WARN: SDL_CreateMutex failed, audio thread safety disabled");
-  SDL_Joystick*pad=NULL; if(SDL_NumJoysticks()>0) pad=SDL_JoystickOpen(0);
+  static SDL_Joystick*sdl_pad=NULL; /* opened after splash — avoids SDL+scePad clash at boot (CE-34878-0) */
   SDL_Window*win=SDL_CreateWindow("BANGERSnMASHED",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,W,H,0);
   if(!win){ log_line("SDL_CreateWindow failed: %s",SDL_GetError()); die("no window"); }
+#ifdef BNM_LINUX
+  bnm_linux_set_window(win);
+#endif
   log_line("main: window created %dx%d",W,H);
   SDL_Surface*surf=SDL_GetWindowSurface(win);
   if(!surf){ log_line("SDL_GetWindowSurface failed: %s",SDL_GetError()); die("no window surface"); }
@@ -464,26 +486,71 @@ int main(int argc,char**argv){
   if(!adev) log_line("SDL_OpenAudioDevice failed: %s (continuing without audio)",SDL_GetError());
   else { log_line("main: audio device %u open",(unsigned)adev); SDL_PauseAudioDevice(adev,0); }
 
-  /* scan paths */
+  /* scan paths (path-only; show progress immediately) */
   log_line("scan: start");
-  scan_dir("/mnt/usb0/BANGERSnMASHED/Instrumentals",0);
-  scan_dir("/mnt/usb0/BANGERSnMASHED/Acapellas",0);
-  scan_dir("/mnt/usb0/BANGERSnMASHED/Drums",0);
-  scan_dir("/data/BANGERSnMASHED/Instrumentals",0);
-  scan_dir("/data/BANGERSnMASHED/Acapellas",0);
-  scan_dir("/data/BANGERSnMASHED/Drums",0);
+  scan_progress();
+#ifdef BNM_LINUX
+  static const char*scan_roots[]={ g_bnm_root, NULL };
+#else
+  static const char*scan_roots[]={
+    "/mnt/usb0/BANGERSnMASHED","/mnt/usb1/BANGERSnMASHED","/data/BANGERSnMASHED",NULL};
+#endif
+  static const char*scan_sub[]={"Instrumentals","Acapellas","Drums",NULL};
+  for(int r=0; scan_roots[r]; r++){
+    for(int s=0; scan_sub[s]; s++){
+      char path[256]; snprintf(path,sizeof path,"%s/%s",scan_roots[r],scan_sub[s]);
+      log_line("scan dir: %s",path);
+      scan_dir(path,0);
+    }
+  }
   scan_done=1;
   log_line("scan: done, %d inst / %d acap / %d drum (%d files)",ninst,nacap,ndrum,scan_files);
-  /* fallback demo */
-  if(!lane[0].pcm){ for(int d=0;d<2;d++){ lane[d].pcm=calloc((size_t)OUTSR*4,2); if(!lane[d].pcm){ log_line("fallback lane%d oom",d); continue; }
-    lane[d].n=OUTSR*4; lane[d].rate=OUTSR; lane[d].vol=0.9f; lane[d].bpm_mul=1.0f; lane[d].keylock=1; snprintf(lane[d].title,sizeof lane[d].title,d==0?"Instrumental":"Acapella"); lane[d].bpm=120; build_waveform(&lane[d]);} }
 
-  int tph=-1,uid=0; sceUserServiceGetInitialUser(&uid); tph=scePadGetHandle(uid,0,0); if(tph<0) tph=scePadOpen(uid,0,0,NULL);
+  int tph=-1;
+  int pad_armed=0; /* scePad opened only after splash — pre-loop open correlated with CE-34878-0 */
+  int fallback_done=0;
+
   int running=1; SDL_Event e; uint32_t t0=SDL_GetTicks();
   int browser_nav_cooldown=0;
+  int frame=0;
+  log_line("main: entering main loop");
   while(running){
+    if(!fallback_done && (ninst+nacap+ndrum)==0){
+      log_line("main: fallback lanes (empty library)");
+      for(int d=0;d<2;d++){
+        lane[d].pcm=calloc((size_t)OUTSR*4,2);
+        if(!lane[d].pcm){ log_line("fallback lane%d oom",d); continue; }
+        lane[d].n=OUTSR*4; lane[d].rate=OUTSR; lane[d].vol=0.9f; lane[d].bpm_mul=1.0f; lane[d].keylock=1;
+        snprintf(lane[d].title,sizeof lane[d].title,d==0?"Instrumental":"Acapella"); lane[d].bpm=120;
+      }
+      fallback_done=1;
+      log_line("main: fallback done pcm0=%p",(void*)lane[0].pcm);
+    } else if(!fallback_done){
+      fallback_done=1;
+      log_line("main: skip fallback (%d library paths)",ninst+nacap+ndrum);
+    }
+    if(!pad_armed){
+      int uid=0;
+      log_line("main: pad init begin");
+      if(sceUserServiceGetInitialUser(&uid)==0){
+        tph=scePadGetHandle(uid,0,0);
+        if(tph<0) tph=scePadOpen(uid,0,0,NULL);
+        log_line("main: pad uid=%d tph=%d",uid,tph);
+      } else log_line("WARN: sceUserServiceGetInitialUser failed");
+      pad_armed=1;
+    }
+    if(!in_splash && !sdl_pad && SDL_WasInit(SDL_INIT_JOYSTICK)==0){
+      SDL_InitSubSystem(SDL_INIT_JOYSTICK);
+      if(SDL_NumJoysticks()>0) sdl_pad=SDL_JoystickOpen(0);
+      log_line("main: SDL joystick for Share opened (%p)",(void*)sdl_pad);
+    }
     while(SDL_PollEvent(&e)){ if(e.type==SDL_QUIT)running=0;
-      if(e.type==SDL_JOYBUTTONDOWN && e.jbutton.button==8){ /* Share = record toggle */
+      /* ignore spurious SDL Share (btn 8) during splash — it tried to malloc 300s recbuf and hard-crashed */
+#ifdef BNM_LINUX
+      if(!in_splash && (sdl_pad || bnm_linux_keyboard_active()) && e.type==SDL_JOYBUTTONDOWN && e.jbutton.button==8){ /* Share = record toggle */
+#else
+      if(!in_splash && sdl_pad && e.type==SDL_JOYBUTTONDOWN && e.jbutton.button==8){ /* Share = record toggle */
+#endif
         if(!recording){
           if(!recbuf){ reccap=(long)OUTSR*REC_SECS; recbuf=malloc((size_t)reccap*4);
             if(!recbuf){ reccap=(long)OUTSR*60; recbuf=malloc((size_t)reccap*4); }
@@ -493,17 +560,34 @@ int main(int argc,char**argv){
         } else {
           recording=0; log_line("record: stop, %ld frames",recn);
           if(aud_wait_idle(500)){
-            char path[256]; snprintf(path,sizeof path,"/mnt/usb0/BANGERSnMASHED/BangersMashedUp/mash_%d.wav",(int)SDL_GetTicks());
+            char path[256];
+#ifdef BNM_LINUX
+            snprintf(path,sizeof path,"%s/BangersMashedUp/mash_%d.wav",g_bnm_root,(int)SDL_GetTicks());
+#else
+            snprintf(path,sizeof path,BNM_DATA_ROOT_S"BangersMashedUp/mash_%d.wav",(int)SDL_GetTicks());
+#endif
             write_wav(path,recbuf,recn,OUTSR);
             free(recbuf); recbuf=NULL; recn=0; reccap=0;
           } else { log_line("record: audio thread busy, buffer leaked (not freed)"); recbuf=NULL; recn=0; reccap=0; }
         }
       } }
     if(rec_overflow){ rec_overflow=0; log_line("record: buffer full at %ld frames, stopped appending",recn); }
-    OrbisPadData pd; memset(&pd,0,sizeof pd); if(tph>=0) scePadReadState(tph,&pd);
+    OrbisPadData pd; memset(&pd,0,sizeof pd);
+    if(tph>0){
+      int pr=scePadReadState(tph,&pd);
+      if(pr!=0){
+        static int pad_warn=0;
+        if(!pad_warn++){ log_line("WARN: scePadReadState failed (%d)",pr); memset(&pd,0,sizeof pd); }
+      }
+    }
     static int pu=0,pd_=0,pl=0,pr=0,pxb=0,pk0=0,pk1=0,ps1=0,ps2=0,pt=0,pr2=0,pl2=0,ptp=0,po2=0,pr3=0,pl3=0;
     double now=(SDL_GetTicks()-t0)/1000.0;
-    if(in_splash){ if(now>=27.0){ in_splash=0; playing_splash=0; splash_pos=0; } }
+    if(in_splash){
+      if(now>=6.0){ in_splash=0; playing_splash=0; splash_pos=0; log_line("main: splash timeout"); }
+      else if((pd.buttons&ORBIS_PAD_BUTTON_CROSS)&&!pxb){
+        in_splash=0; playing_splash=0; splash_pos=0; pxb=1; log_line("main: splash skipped (Cross)");
+      }
+    }
     else if(browser_open){
       /* right stick navigation */
       if(browser_nav_cooldown==0){
@@ -586,25 +670,25 @@ int main(int argc,char**argv){
       /* Options opens browser */
       if((pd.buttons&ORBIS_PAD_BUTTON_OPTIONS)&&!po2){ browser_open=1; po2=1;} if(!(pd.buttons&ORBIS_PAD_BUTTON_OPTIONS))po2=0;
       /* controller light bar: color by vocal (acapella) energy */
-      if(tph>=0){ float w1=(xf<=0)?1.0f:(1.0f-xf); float w2=(xf>=0)?1.0f:(1.0f+xf);
+      if(tph>0){ float w1=(xf<=0)?1.0f:(1.0f-xf); float w2=(xf>=0)?1.0f:(1.0f+xf);
         uint8_t r=(uint8_t)(80+175*w2*vocal_env*4); uint8_t g=(uint8_t)(40+60*vocal_env*4); uint8_t b=(uint8_t)(200*vocal_env*4+40*w2);
         if(r>255)r=255; if(g>255)g=255; if(b>255)b=255;
         OrbisPadColor lc; lc.r=r;lc.g=g;lc.b=b; scePadSetLightBar(tph,&lc); }
       /* beat rumble on bass */
       static int beat_prev=0; int beat_now=0;
       if(lane[0].playing&&lane[0].bpm>0){ double b=floor((lane[0].pos/lane[0].rate)*lane[0].bpm/60.0); if((int)b!=beat_prev){ beat_prev=(int)b; beat_now=1; } }
-      if(tph>=0){ OrbisPadVibeParam vp; memset(&vp,0,sizeof vp); if(beat_now){ vp.smMotor=(uint8_t)(60+120*bass_env*4); vp.lgMotor=(uint8_t)(80+160*bass_env*4); if(vp.smMotor>255)vp.smMotor=255; if(vp.lgMotor>255)vp.lgMotor=255; } scePadSetVibration(tph,&vp); }
+      if(tph>0){ OrbisPadVibeParam vp; memset(&vp,0,sizeof vp); if(beat_now){ vp.smMotor=(uint8_t)(60+120*bass_env*4); vp.lgMotor=(uint8_t)(80+160*bass_env*4); if(vp.smMotor>255)vp.smMotor=255; if(vp.lgMotor>255)vp.lgMotor=255; } scePadSetVibration(tph,&vp); }
     }
 
     /* render */
     memcpy(T,bgb,W*H*4);
-    if(in_splash){ draw_splash(now); }
+    if(in_splash) draw_splash_lite();
     else if(browser_open){ draw_browser(); }
     else {
       rect(0,0,W,64,C_PANEL,1); rect(0,63,W,1,C_LINE,0.6f);
       rect(12,13,6,26,C_ORANGE,1);
       text(F_TITLE,26,10,"BANGERSnMASHED",C_ORANGE,1,0,0);
-      { char vb[16]; snprintf(vb,sizeof vb,"v0.20");
+      { char vb[16]; snprintf(vb,sizeof vb,"v0.25");
         text(F_CAP,W-20-text_w(F_CAP,vb,0,0),16,vb,C_DIM,1,0,0); }
       /* key hints: these mirror the real bindings exactly (no invented controls) */
       { float hx=26;
@@ -677,6 +761,10 @@ int main(int argc,char**argv){
         text_c(F_CAP,W-58,H-27,"REC",C_BG,1,0,0); }
     }
     present();
+    if(frame==0) log_line("main: first frame presented (splash=%d)",in_splash);
+    if(frame==60) log_line("main: frame 60 (splash=%d)",in_splash);
+    frame++;
+    if(frame<4 || !(frame&63)) SDL_Delay(1);
   }
   log_line("main: exit");
   if(adev){ SDL_PauseAudioDevice(adev,1); SDL_CloseAudioDevice(adev); adev=0; }
